@@ -150,7 +150,10 @@ export const fixAttendanceRecord = (
 
   const getDayNameFromDate = (dateStr: string) => {
     if (!dateStr) return '';
-    const dateObj = new Date(dateStr);
+    const match = String(dateStr).trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
+    const dateObj = match
+      ? new Date(parseInt(match[1], 10), parseInt(match[2], 10) - 1, parseInt(match[3], 10))
+      : new Date(dateStr);
     if (isNaN(dateObj.getTime())) return '';
     const days = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
     return days[dateObj.getDay()];

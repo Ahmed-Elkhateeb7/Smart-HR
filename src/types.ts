@@ -112,6 +112,7 @@ export interface PayrollRecord {
   fridayOvertimeHours?: number;
   fridayOvertimeRate?: number;
   fridayOvertimePay?: number;
+  manualOvertimeOverride?: boolean;
   bonus?: number;
   deductions: number;
   latePenaltyDeduction: number;

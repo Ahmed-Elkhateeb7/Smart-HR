@@ -1,4 +1,4 @@
-import React, { useState, useRef, useEffect } from "react";
+import React, { useState, useRef, useEffect, useMemo } from "react";
 import {
   Calculator,
   ShieldCheck,
@@ -29,20 +29,32 @@ import {
   ChevronDown,
   FileSpreadsheet,
   Clock,
+  RefreshCw,
+  Sun,
+  Moon,
+  CalendarDays,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
-import { PayrollRecord, Employee, Department } from "../types";
+import { PayrollRecord, Employee, Department, AttendanceRecord, Shift } from "../types";
 import { PayslipModal } from "./PayslipModal";
+import {
+  aggregateMonthlyAttendanceOvertime,
+  getAvailableAttendanceMonths,
+  AttendanceOvertimeSummary,
+} from "../utils/overtime";
 
 interface PayrollViewProps {
   payrollRecords: PayrollRecord[];
   employees?: Employee[];
   departments?: Department[];
+  attendanceRecords?: AttendanceRecord[];
+  shifts?: Shift[];
   searchTerm?: string;
   setSearchTerm?: (term: string) => void;
   onApprovePayroll: (month: string) => void;
   onUpdatePayrollRecord?: (updatedRec: PayrollRecord) => void;
   onGeneratePayroll?: (month: string) => void;
+  onSyncMonthOvertime?: (month: string) => void;
   currencySymbol: string;
 }
 
@@ -50,14 +62,26 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
   payrollRecords,
   employees = [],
   departments: deptList = [],
+  attendanceRecords = [],
+  shifts = [],
   searchTerm,
   setSearchTerm,
   onApprovePayroll,
   onUpdatePayrollRecord,
   onGeneratePayroll,
+  onSyncMonthOvertime,
   currencySymbol,
 }) => {
-  const [selectedMonth, setSelectedMonth] = useState<string>("2026-07");
+  const [selectedMonth, setSelectedMonth] = useState<string>(() => {
+    const attMonths = getAvailableAttendanceMonths(attendanceRecords);
+    if (attMonths.length > 0) return attMonths[0];
+    const payMonths = Array.from(
+      new Set(payrollRecords.map((p) => p?.month).filter(Boolean) as string[]),
+    ).sort().reverse();
+    if (payMonths.length > 0) return payMonths[0];
+    const now = new Date();
+    return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
+  });
   const [searchQuery, setSearchQuery] = useState<string>(searchTerm || "");
 
   useEffect(() => {
@@ -68,6 +92,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
   const [selectedDepartment, setSelectedDepartment] = useState<string>("all");
   const [isSpreadsheetMode, setIsSpreadsheetMode] = useState<boolean>(false);
   const [activeTableTab, setActiveTableTab] = useState<'main' | 'overtime'>('main');
+  const [overtimeFilterMode, setOvertimeFilterMode] = useState<'all' | 'friday' | 'extra_hours'>('all');
   const [editingRecord, setEditingRecord] = useState<PayrollRecord | null>(
     null,
   );
@@ -313,13 +338,27 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
     setTimeout(() => setNotification(null), 3000);
   };
 
+  const OVERTIME_FIELDS = new Set<keyof PayrollRecord>([
+    "overtimeHoursDay",
+    "overtimeHoursNight",
+    "fridayOvertimeHours",
+    "overtimeRateDay",
+    "overtimeRateNight",
+    "fridayOvertimeRate",
+    "overtimePay",
+  ]);
+
   const handleFieldChange = (
     rec: PayrollRecord,
     field: keyof PayrollRecord,
     value: any,
   ) => {
     if (!onUpdatePayrollRecord) return;
-    const updated = calculateRecord(rec, { [field]: value });
+    const patch: Partial<PayrollRecord> = { [field]: value };
+    if (OVERTIME_FIELDS.has(field)) {
+      patch.manualOvertimeOverride = true;
+    }
+    const updated = calculateRecord(rec, patch);
     onUpdatePayrollRecord(updated);
   };
 
@@ -355,8 +394,282 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
     new Set([
       ...deptList.map((d) => d.name),
       ...monthRecords.map((r) => r.department),
+      ...employees.map((e) => e.department),
     ]),
   ).filter(Boolean);
+
+  // Linked Attendance Overtime Calculation for selectedMonth
+  const availableAttendanceMonths = useMemo(
+    () => getAvailableAttendanceMonths(attendanceRecords),
+    [attendanceRecords],
+  );
+
+  const attendanceHasMonthRecords = useMemo(
+    () => attendanceRecords.some((r) => r?.date?.startsWith(selectedMonth)),
+    [attendanceRecords, selectedMonth],
+  );
+
+  const attendanceOvertimeMap = useMemo(
+    () =>
+      aggregateMonthlyAttendanceOvertime(
+        attendanceRecords,
+        shifts,
+        employees,
+        selectedMonth,
+      ),
+    [attendanceRecords, shifts, employees, selectedMonth],
+  );
+
+  interface OvertimeRowItem {
+    key: string;
+    payrollRecord: PayrollRecord;
+    employeeName: string;
+    employeeCode: string;
+    position: string;
+    department: string;
+    baseSalary: number;
+    dayHours: number;
+    nightHours: number;
+    fridayHours: number;
+    fridayDaysCount: number;
+    fridayDates: string[];
+    incompleteFridayCount: number;
+    extraHoursDates: string[];
+    dayRate: number;
+    nightRate: number;
+    fridayRate: number;
+    dayPay: number;
+    nightPay: number;
+    fridayPay: number;
+    extraHoursPay: number;
+    totalOvertimePay: number;
+    hasFridayWork: boolean;
+    hasExtraHoursWork: boolean;
+    isLinkedFromAttendance: boolean;
+  }
+
+  const allOvertimeItems = useMemo<OvertimeRowItem[]>(() => {
+    const itemsMap = new Map<string, OvertimeRowItem>();
+
+    const findSummaryForPayroll = (rec: PayrollRecord): AttendanceOvertimeSummary | undefined => {
+      if (attendanceOvertimeMap.has(rec.employeeId)) {
+        return attendanceOvertimeMap.get(rec.employeeId);
+      }
+      const cleanCode = (rec.employeeCode || "").replace(/^0+/, "").trim();
+      const cleanName = (rec.employeeName || "").trim();
+      for (const s of attendanceOvertimeMap.values()) {
+        const sCode = (s.employeeCode || "").replace(/^0+/, "").trim();
+        if (cleanCode && sCode && cleanCode === sCode) return s;
+        if (cleanName && s.employeeName && s.employeeName.trim() === cleanName) return s;
+      }
+      return undefined;
+    };
+
+    const usedSummaryKeys = new Set<string>();
+
+    const buildItem = (
+      rec: PayrollRecord,
+      summary?: AttendanceOvertimeSummary,
+    ): OvertimeRowItem | null => {
+      const emp = employees.find(
+        (e) =>
+          e.id === rec.employeeId ||
+          (rec.employeeCode && e.employeeCode === rec.employeeCode),
+      );
+      const isManual = Boolean(rec.manualOvertimeOverride);
+
+      const dayHours = isManual
+        ? Number(rec.overtimeHoursDay || 0)
+        : summary
+          ? summary.dayHours
+          : !attendanceHasMonthRecords
+            ? Number(rec.overtimeHoursDay || 0)
+            : 0;
+
+      const nightHours = isManual
+        ? Number(rec.overtimeHoursNight || 0)
+        : summary
+          ? summary.nightHours
+          : !attendanceHasMonthRecords
+            ? Number(rec.overtimeHoursNight || 0)
+            : 0;
+
+      const fridayHours = isManual
+        ? Number(rec.fridayOvertimeHours || 0)
+        : summary
+          ? summary.fridayHours
+          : !attendanceHasMonthRecords
+            ? Number(rec.fridayOvertimeHours || 0)
+            : 0;
+
+      const fridayDaysCount = summary
+        ? summary.fridayDaysCount
+        : fridayHours > 0
+          ? 1
+          : 0;
+      const fridayDates = summary?.fridayDates || [];
+      const incompleteFridayCount = summary?.incompleteFridayCount || 0;
+      const extraHoursDates = summary?.extraHoursDates || [];
+
+      const hasFridayWork = fridayHours > 0 || fridayDaysCount > 0;
+      const hasExtraHoursWork = dayHours > 0 || nightHours > 0;
+
+      // Only include employees who actually worked Fridays OR worked extra Day/Night hours
+      if (!hasFridayWork && !hasExtraHoursWork) {
+        return null;
+      }
+
+      const baseSalary = Number(rec.baseSalary || emp?.baseSalary || summary?.baseSalary || 0);
+      const hourlyRate = baseSalary / 240;
+      const dayRate = rec.overtimeRateDay !== undefined ? Number(rec.overtimeRateDay) : 1.5;
+      const nightRate = rec.overtimeRateNight !== undefined ? Number(rec.overtimeRateNight) : 2.0;
+      const fridayRate = rec.fridayOvertimeRate !== undefined ? Number(rec.fridayOvertimeRate) : 2.0;
+
+      const dayPay = Math.round(dayHours * hourlyRate * dayRate);
+      const nightPay = Math.round(nightHours * hourlyRate * nightRate);
+      const fridayPay = Math.round(fridayHours * hourlyRate * fridayRate);
+      const extraHoursPay = dayPay + nightPay;
+      const totalOvertimePay = dayPay + nightPay + fridayPay;
+
+      const syncedPayrollRec: PayrollRecord = {
+        ...rec,
+        baseSalary,
+        overtimeHoursDay: dayHours,
+        overtimeHoursNight: nightHours,
+        fridayOvertimeHours: fridayHours,
+        overtimeRateDay: dayRate,
+        overtimeRateNight: nightRate,
+        fridayOvertimeRate: fridayRate,
+        fridayOvertimePay: fridayPay,
+        overtimeHours: Math.round((dayHours + nightHours + fridayHours) * 100) / 100,
+        overtimePay: totalOvertimePay,
+      };
+
+      const displayName = getEmpDisplayName(
+        emp?.name || rec.employeeName || summary?.employeeName,
+        emp?.employeeCode || rec.employeeCode || summary?.employeeCode || rec.employeeId,
+      );
+
+      return {
+        key: rec.employeeId || rec.id,
+        payrollRecord: syncedPayrollRec,
+        employeeName: displayName,
+        employeeCode: emp?.employeeCode || rec.employeeCode || summary?.employeeCode || "-",
+        position: emp?.position || rec.position || summary?.position || "موظف",
+        department: emp?.department || rec.department || summary?.department || "عام",
+        baseSalary,
+        dayHours,
+        nightHours,
+        fridayHours,
+        fridayDaysCount,
+        fridayDates,
+        incompleteFridayCount,
+        extraHoursDates,
+        dayRate,
+        nightRate,
+        fridayRate,
+        dayPay,
+        nightPay,
+        fridayPay,
+        extraHoursPay,
+        totalOvertimePay,
+        hasFridayWork,
+        hasExtraHoursWork,
+        isLinkedFromAttendance: Boolean(summary) && !isManual,
+      };
+    };
+
+    // 1. Check existing payroll records for selectedMonth
+    monthRecords.forEach((rec) => {
+      const summary = findSummaryForPayroll(rec);
+      if (summary) usedSummaryKeys.add(summary.canonicalKey);
+      const item = buildItem(rec, summary);
+      if (item) {
+        itemsMap.set(item.key, item);
+      }
+    });
+
+    // 2. Include employees from attendanceOvertimeMap even if payroll isn't generated yet for selectedMonth
+    attendanceOvertimeMap.forEach((summary, sKey) => {
+      if (usedSummaryKeys.has(sKey)) return;
+      const emp = summary.matchedEmployee;
+      const draftPayrollRec: PayrollRecord = {
+        id: `pay-${summary.employeeId}-${selectedMonth}`,
+        employeeId: summary.employeeId,
+        employeeName: summary.employeeName,
+        employeeCode: summary.employeeCode,
+        position: summary.position,
+        department: summary.department,
+        month: selectedMonth,
+        baseSalary: summary.baseSalary,
+        allowances: summary.allowances,
+        overtimeHours: summary.dayHours + summary.nightHours + summary.fridayHours,
+        overtimeRate: 1.5,
+        overtimePay: 0,
+        overtimeHoursDay: summary.dayHours,
+        overtimeHoursNight: summary.nightHours,
+        overtimeRateDay: 1.5,
+        overtimeRateNight: 2.0,
+        fridayOvertimeHours: summary.fridayHours,
+        fridayOvertimeRate: 2.0,
+        fridayOvertimePay: 0,
+        bonus: 0,
+        deductions: 0,
+        latePenaltyDeduction: 0,
+        loanInstallment: 0,
+        socialInsurance: summary.socialInsurance,
+        netSalary: Math.round(summary.baseSalary + summary.allowances - summary.socialInsurance),
+        status: "draft",
+      };
+      const item = buildItem(draftPayrollRec, summary);
+      if (item && !itemsMap.has(item.key)) {
+        itemsMap.set(item.key, item);
+      }
+    });
+
+    return Array.from(itemsMap.values());
+  }, [
+    monthRecords,
+    attendanceOvertimeMap,
+    attendanceHasMonthRecords,
+    employees,
+    selectedMonth,
+  ]);
+
+  const searchFilteredOvertimeItems = useMemo(() => {
+    const q = searchQuery.toLowerCase().trim();
+    return allOvertimeItems.filter((item) => {
+      const matchesSearch =
+        !q ||
+        item.employeeName.toLowerCase().includes(q) ||
+        item.employeeCode.toLowerCase().includes(q) ||
+        item.position.toLowerCase().includes(q);
+      const matchesDept =
+        selectedDepartment === "all" || item.department === selectedDepartment;
+      return matchesSearch && matchesDept;
+    });
+  }, [allOvertimeItems, searchQuery, selectedDepartment]);
+
+  const fridayOnlyOvertimeItems = useMemo(
+    () => searchFilteredOvertimeItems.filter((item) => item.hasFridayWork),
+    [searchFilteredOvertimeItems],
+  );
+
+  const extraHoursOnlyOvertimeItems = useMemo(
+    () => searchFilteredOvertimeItems.filter((item) => item.hasExtraHoursWork),
+    [searchFilteredOvertimeItems],
+  );
+
+  const displayedOvertimeItems = useMemo(() => {
+    if (overtimeFilterMode === "friday") return fridayOnlyOvertimeItems;
+    if (overtimeFilterMode === "extra_hours") return extraHoursOnlyOvertimeItems;
+    return searchFilteredOvertimeItems;
+  }, [
+    overtimeFilterMode,
+    fridayOnlyOvertimeItems,
+    extraHoursOnlyOvertimeItems,
+    searchFilteredOvertimeItems,
+  ]);
 
   // Global Financial Statistics
   const totalBaseSalary = filteredRecords.reduce(
@@ -563,62 +876,144 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
   const exportOvertimeToExcel = () => {
     const monthLabel = getSelectedMonthLabel();
     const dateStr = new Date().toLocaleDateString("ar-EG");
+    const filterTitle =
+      overtimeFilterMode === "friday"
+        ? "موظفو إضافي الجمعة فقط"
+        : overtimeFilterMode === "extra_hours"
+          ? "موظفو الساعات الزيادة (الليل والنهار) فقط"
+          : "الكل (إضافي الجمعة + الساعات الزيادة)";
+
+    const totalDisplayedPay = displayedOvertimeItems.reduce(
+      (sum, item) =>
+        sum +
+        (overtimeFilterMode === "friday"
+          ? item.fridayPay
+          : overtimeFilterMode === "extra_hours"
+            ? item.extraHoursPay
+            : item.totalOvertimePay),
+      0,
+    );
 
     const summaryLines = [
-      ["سجل تفاصيل ومستحقات العمل الإضافي (Overtime Report)"],
+      ["سجل تفاصيل ومستحقات العمل الإضافي المربوط بالحضور والانصراف"],
+      [`التصنيف المعروض:`, filterTitle],
       [`الفترة المالية:`, monthLabel],
       [`تاريخ التصدير:`, dateStr],
       [`حالة المسير:`, isApproved ? "معتمد ومقفل" : "مسودة وتحت المراجعة"],
       [""],
       ["--- ملخص الساعات والمبالغ ---"],
-      ["إجمالي عدد الموظفين في السجل", filteredRecords.length],
-      [
-        "إجمالي الساعات الإضافية النهارية",
-        filteredRecords.reduce((sum, r) => sum + (r.overtimeHoursDay || 0), 0),
-      ],
-      [
-        "إجمالي الساعات الإضافية الليلية",
-        filteredRecords.reduce((sum, r) => sum + (r.overtimeHoursNight || 0), 0),
-      ],
-      [
-        "إجمالي ساعات الجمع والعطلات",
-        filteredRecords.reduce((sum, r) => sum + (r.fridayOvertimeHours || 0), 0),
-      ],
-      ["إجمالي المبالغ المستحقة للإضافي", `${totalOvertime} ${currencySymbol}`],
+      ["إجمالي عدد الموظفين في السجل", displayedOvertimeItems.length],
+      ...(overtimeFilterMode !== "friday"
+        ? [
+            [
+              "إجمالي الساعات الإضافية النهارية",
+              displayedOvertimeItems.reduce((sum, r) => sum + r.dayHours, 0),
+            ],
+            [
+              "إجمالي الساعات الإضافية الليلية",
+              displayedOvertimeItems.reduce((sum, r) => sum + r.nightHours, 0),
+            ],
+          ]
+        : []),
+      ...(overtimeFilterMode !== "extra_hours"
+        ? [
+            [
+              "إجمالي أيام الجمعة المسجلة",
+              displayedOvertimeItems.reduce((sum, r) => sum + r.fridayDaysCount, 0),
+            ],
+            [
+              "إجمالي ساعات إضافي الجمعة",
+              displayedOvertimeItems.reduce((sum, r) => sum + r.fridayHours, 0),
+            ],
+          ]
+        : []),
+      ["إجمالي المبالغ المستحقة للإضافي", `${totalDisplayedPay} ${currencySymbol}`],
       [""],
       ["--- تفاصيل العمل الإضافي حسب الموظف ---"],
     ];
 
-    const headers = [
-      "كود الموظف",
-      "الاسم الكامل",
-      "الوظيفة",
-      "القسم",
-      "الراتب الأساسي",
-      "إضافي نهار (ساعة)",
-      "إضافي ليل (ساعة)",
-      "إضافي الجمعة/العطلات (ساعة)",
-      "إجمالي الساعات الإضافية",
-      "إجمالي مستحق الإضافي (ج.م)",
-    ];
+    const headers =
+      overtimeFilterMode === "friday"
+        ? [
+            "كود الموظف",
+            "الاسم الكامل",
+            "الوظيفة",
+            "القسم",
+            "الراتب الأساسي",
+            "عدد أيام الجمعة",
+            "تواريخ الجمعة",
+            "ساعات إضافي الجمعة",
+            `مستحق إضافي الجمعة (${currencySymbol})`,
+          ]
+        : overtimeFilterMode === "extra_hours"
+          ? [
+              "كود الموظف",
+              "الاسم الكامل",
+              "الوظيفة",
+              "القسم",
+              "الراتب الأساسي",
+              "إضافي نهار (ساعة)",
+              "إضافي ليل (ساعة)",
+              "إجمالي الساعات الزيادة",
+              "تواريخ الساعات الزيادة",
+              `مستحق إضافي الساعات (${currencySymbol})`,
+            ]
+          : [
+              "كود الموظف",
+              "الاسم الكامل",
+              "الوظيفة",
+              "القسم",
+              "الراتب الأساسي",
+              "إضافي نهار (ساعة)",
+              "إضافي ليل (ساعة)",
+              "أيام الجمعة",
+              "إضافي الجمعة (ساعة)",
+              "إجمالي الساعات الإضافية",
+              `إجمالي مستحق الإضافي (${currencySymbol})`,
+            ];
 
-    const rows = filteredRecords.map((rec) => {
-      const dayH = rec.overtimeHoursDay || 0;
-      const nightH = rec.overtimeHoursNight || 0;
-      const friH = rec.fridayOvertimeHours || 0;
-      const totalHours = dayH + nightH + friH;
-
+    const rows = displayedOvertimeItems.map((item) => {
+      if (overtimeFilterMode === "friday") {
+        return [
+          item.employeeCode,
+          item.employeeName,
+          item.position,
+          item.department,
+          item.baseSalary,
+          item.fridayDaysCount,
+          item.fridayDates.join(" | ") || "-",
+          item.fridayHours,
+          item.fridayPay,
+        ];
+      }
+      if (overtimeFilterMode === "extra_hours") {
+        return [
+          item.employeeCode,
+          item.employeeName,
+          item.position,
+          item.department,
+          item.baseSalary,
+          item.dayHours,
+          item.nightHours,
+          Math.round((item.dayHours + item.nightHours) * 100) / 100,
+          item.extraHoursDates.join(" | ") || "-",
+          item.extraHoursPay,
+        ];
+      }
+      const totalHours =
+        Math.round((item.dayHours + item.nightHours + item.fridayHours) * 100) / 100;
       return [
-        rec.employeeCode,
-        rec.employeeName,
-        rec.position,
-        rec.department,
-        rec.baseSalary,
-        dayH,
-        nightH,
-        friH,
+        item.employeeCode,
+        item.employeeName,
+        item.position,
+        item.department,
+        item.baseSalary,
+        item.dayHours,
+        item.nightHours,
+        item.fridayDaysCount,
+        item.fridayHours,
         totalHours,
-        rec.overtimePay,
+        item.totalOvertimePay,
       ];
     });
 
@@ -640,13 +1035,13 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
     link.setAttribute("href", url);
     link.setAttribute(
       "download",
-      `سجل_تفاصيل_الإضافي_${selectedMonth}.csv`,
+      `سجل_تفاصيل_الإضافي_${overtimeFilterMode}_${selectedMonth}.csv`,
     );
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
     triggerNotify(
-      `تم استخراج وتنزيل سجل تفاصيل الإضافي بصيغة Excel لشهر ${monthLabel} بنجاح!`,
+      `تم استخراج وتنزيل سجل تفاصيل الإضافي (${filterTitle}) لشهر ${monthLabel} بنجاح!`,
     );
   };
 
@@ -1337,158 +1732,461 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
 
       {activeTableTab === 'overtime' && (
         <>
-      {/* Overtime Breakdown Table */}
-      <div className="mt-4 mb-4 flex flex-col sm:flex-row items-start sm:items-center justify-between gap-3">
-        <h3 className="text-lg font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
-          <Clock className="w-5 h-5 text-blue-600" />
-          <span>سجل ساعات الإضافي (الليل، النهار، الجمعة)</span>
-        </h3>
+      {/* Overtime Breakdown Header & Actions */}
+      <div className="mt-4 mb-4 flex flex-col lg:flex-row items-start lg:items-center justify-between gap-3">
+        <div>
+          <h3 className="text-lg font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+            <Clock className="w-5 h-5 text-blue-600" />
+            <span>سجل تفاصيل الإضافي المربوط بالحضور والانصراف</span>
+          </h3>
+          <p className="text-[11px] text-slate-500 dark:text-slate-400 font-semibold mt-0.5">
+            يظهر هنا فقط الموظفون الذين عملوا أيام الجمعة أو حققوا ساعات عمل زيادة (نهار / ليل) في سجلات الحضور والانصراف لشهر {getSelectedMonthLabel()}.
+          </p>
+        </div>
 
-        <button
-          type="button"
-          onClick={exportOvertimeToExcel}
-          className="px-3.5 py-2 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 font-bold text-xs flex items-center gap-1.5 hover:bg-emerald-100 transition-all cursor-pointer shadow-xs"
-          title="تنزيل سجل تفاصيل الإضافي Excel"
-        >
-          <Download className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
-          <span>تنزيل سجل الإضافي بصيغة Excel</span>
-        </button>
+        <div className="flex flex-wrap items-center gap-2">
+          {onSyncMonthOvertime && (
+            <button
+              type="button"
+              disabled={isApproved}
+              onClick={() => {
+                onSyncMonthOvertime(selectedMonth);
+                triggerNotify(`تمت مزامنة وتحديث ساعات الإضافي من ملف الحضور والانصراف لشهر ${getSelectedMonthLabel()} بنجاح!`);
+              }}
+              className={`px-3.5 py-2 rounded-xl border font-bold text-xs flex items-center gap-1.5 transition-all cursor-pointer shadow-xs ${
+                isApproved
+                  ? "border-slate-200 bg-slate-100 text-slate-400 cursor-not-allowed"
+                  : "border-blue-200 dark:border-blue-900/60 bg-blue-50 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300 hover:bg-blue-100"
+              }`}
+              title="إعادة حساب وتحديث ساعات الإضافي من ملف الحضور والانصراف"
+            >
+              <RefreshCw className="w-4 h-4 shrink-0" />
+              <span>مزامنة من الحضور والانصراف</span>
+            </button>
+          )}
+
+          <button
+            type="button"
+            onClick={exportOvertimeToExcel}
+            className="px-3.5 py-2 rounded-xl border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 font-bold text-xs flex items-center gap-1.5 hover:bg-emerald-100 transition-all cursor-pointer shadow-xs"
+            title="تنزيل سجل تفاصيل الإضافي Excel"
+          >
+            <Download className="w-4 h-4 text-emerald-600 dark:text-emerald-400" />
+            <span>تنزيل سجل الإضافي Excel</span>
+          </button>
+        </div>
       </div>
+
+      {/* Quick switch if attendance exists in other months */}
+      {!attendanceHasMonthRecords && availableAttendanceMonths.length > 0 && (
+        <div className="mb-4 p-3.5 rounded-2xl bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-800/60 flex flex-wrap items-center justify-between gap-3 text-xs">
+          <div className="flex items-center gap-2 text-amber-800 dark:text-amber-200 font-bold">
+            <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
+            <span>
+              لا توجد سجلات حضور وانصراف مسجلة في {getSelectedMonthLabel()}. الأشهر المتوفرة في سجل الحضور والانصراف:
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            {availableAttendanceMonths.map((m) => (
+              <button
+                key={m}
+                type="button"
+                onClick={() => setSelectedMonth(m)}
+                className="px-3 py-1.5 rounded-xl bg-amber-600 hover:bg-amber-700 text-white font-extrabold text-xs transition-all cursor-pointer shadow-xs"
+              >
+                عرض شهر {m}
+              </button>
+            ))}
+          </div>
+        </div>
+      )}
+
+      {/* Separated Filter Buttons: All vs Friday Only vs Extra Hours (Day & Night) Only */}
+      <div className="mb-4 flex flex-wrap items-center justify-between gap-3 bg-white dark:bg-slate-800 p-3 rounded-2xl border border-slate-200 dark:border-slate-700 shadow-xs">
+        <div className="flex flex-wrap items-center gap-2">
+          <button
+            type="button"
+            onClick={() => setOvertimeFilterMode("all")}
+            className={`px-4 py-2 rounded-xl font-extrabold text-xs flex items-center gap-2 transition-all cursor-pointer ${
+              overtimeFilterMode === "all"
+                ? "bg-slate-900 dark:bg-indigo-600 text-white shadow-sm"
+                : "bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-200 dark:hover:bg-slate-700"
+            }`}
+          >
+            <Filter className="w-3.5 h-3.5" />
+            <span>الكل (مستحقو الإضافي)</span>
+            <span className={`px-2 py-0.5 rounded-lg text-[10px] font-black ${
+              overtimeFilterMode === "all"
+                ? "bg-white/20 text-white"
+                : "bg-white dark:bg-slate-800 text-slate-700 dark:text-slate-200"
+            }`}>
+              {searchFilteredOvertimeItems.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setOvertimeFilterMode("friday")}
+            className={`px-4 py-2 rounded-xl font-extrabold text-xs flex items-center gap-2 transition-all cursor-pointer ${
+              overtimeFilterMode === "friday"
+                ? "bg-emerald-600 text-white shadow-sm shadow-emerald-600/20"
+                : "bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border border-emerald-200 dark:border-emerald-900/50 hover:bg-emerald-100"
+            }`}
+          >
+            <CalendarDays className="w-3.5 h-3.5" />
+            <span>موظفو إضافي الجمعة</span>
+            <span className={`px-2 py-0.5 rounded-lg text-[10px] font-black ${
+              overtimeFilterMode === "friday"
+                ? "bg-white/20 text-white"
+                : "bg-emerald-100 dark:bg-emerald-900/60 text-emerald-800 dark:text-emerald-200"
+            }`}>
+              {fridayOnlyOvertimeItems.length}
+            </span>
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setOvertimeFilterMode("extra_hours")}
+            className={`px-4 py-2 rounded-xl font-extrabold text-xs flex items-center gap-2 transition-all cursor-pointer ${
+              overtimeFilterMode === "extra_hours"
+                ? "bg-indigo-600 text-white shadow-sm shadow-indigo-600/20"
+                : "bg-indigo-50 dark:bg-indigo-950/30 text-indigo-700 dark:text-indigo-300 border border-indigo-200 dark:border-indigo-900/50 hover:bg-indigo-100"
+            }`}
+          >
+            <Clock className="w-3.5 h-3.5" />
+            <span>موظفو إضافي الساعات الزيادة (الليل والنهار)</span>
+            <span className={`px-2 py-0.5 rounded-lg text-[10px] font-black ${
+              overtimeFilterMode === "extra_hours"
+                ? "bg-white/20 text-white"
+                : "bg-indigo-100 dark:bg-indigo-900/60 text-indigo-800 dark:text-indigo-200"
+            }`}>
+              {extraHoursOnlyOvertimeItems.length}
+            </span>
+          </button>
+        </div>
+
+        {/* Active Filter Mini Totals */}
+        <div className="flex flex-wrap items-center gap-3 text-[11px] font-bold">
+          {overtimeFilterMode !== "extra_hours" && (
+            <div className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border border-emerald-100 dark:border-emerald-900/40">
+              ساعات الجمعة:{" "}
+              <span className="font-black">
+                {displayedOvertimeItems.reduce((s, i) => s + i.fridayHours, 0)}س
+              </span>
+            </div>
+          )}
+          {overtimeFilterMode !== "friday" && (
+            <>
+              <div className="px-3 py-1.5 rounded-xl bg-blue-50 dark:bg-blue-950/30 text-blue-700 dark:text-blue-300 border border-blue-100 dark:border-blue-900/40">
+                ساعات النهار:{" "}
+                <span className="font-black">
+                  {displayedOvertimeItems.reduce((s, i) => s + i.dayHours, 0)}س
+                </span>
+              </div>
+              <div className="px-3 py-1.5 rounded-xl bg-purple-50 dark:bg-purple-950/30 text-purple-700 dark:text-purple-300 border border-purple-100 dark:border-purple-900/40">
+                ساعات الليل:{" "}
+                <span className="font-black">
+                  {displayedOvertimeItems.reduce((s, i) => s + i.nightHours, 0)}س
+                </span>
+              </div>
+            </>
+          )}
+          <div className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-900 text-slate-800 dark:text-slate-100 border border-slate-200 dark:border-slate-700">
+            إجمالي القيمة:{" "}
+            <span className="font-black text-indigo-600 dark:text-indigo-400">
+              {displayedOvertimeItems
+                .reduce(
+                  (s, i) =>
+                    s +
+                    (overtimeFilterMode === "friday"
+                      ? i.fridayPay
+                      : overtimeFilterMode === "extra_hours"
+                        ? i.extraHoursPay
+                        : i.totalOvertimePay),
+                  0,
+                )
+                .toLocaleString()}{" "}
+              {currencySymbol}
+            </span>
+          </div>
+        </div>
+      </div>
+
       <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-xs mb-8">
         <table className="w-full text-right text-xs">
           <thead className="bg-slate-50 dark:bg-slate-900/80 text-slate-600 dark:text-slate-400 font-black border-b border-slate-200 dark:border-slate-700">
             <tr>
-              <th className="p-3.5 min-w-[150px]">الموظف والوظيفة</th>
+              <th className="p-3.5 min-w-[170px]">الموظف والوظيفة</th>
               <th className="p-3.5 text-center">الراتب الأساسي</th>
-              <th className="p-3.5 text-center">إضافي نهار (ساعة)</th>
-              <th className="p-3.5 text-center">إضافي ليل (ساعة)</th>
-              <th className="p-3.5 text-center">إضافي الجمعة (ساعة)</th>
-              <th className="p-3.5 text-center font-black text-indigo-600 dark:text-indigo-400 bg-indigo-50/20 dark:bg-indigo-950/10">
-                إجمالي قيمة الإضافي
-              </th>
-              <th className="p-3.5 text-center min-w-[140px]">
+              {overtimeFilterMode === "friday" && (
+                <>
+                  <th className="p-3.5 text-center min-w-[160px]">أيام وتواريخ الجمعة</th>
+                  <th className="p-3.5 text-center">ساعات إضافي الجمعة</th>
+                  <th className="p-3.5 text-center font-black text-emerald-600 dark:text-emerald-400 bg-emerald-50/30 dark:bg-emerald-950/15">
+                    مستحق إضافي الجمعة
+                  </th>
+                </>
+              )}
+              {overtimeFilterMode === "extra_hours" && (
+                <>
+                  <th className="p-3.5 text-center">إضافي نهار (ساعة)</th>
+                  <th className="p-3.5 text-center">إضافي ليل (ساعة)</th>
+                  <th className="p-3.5 text-center min-w-[150px]">إجمالي الساعات الزيادة والتواريخ</th>
+                  <th className="p-3.5 text-center font-black text-indigo-600 dark:text-indigo-400 bg-indigo-50/20 dark:bg-indigo-950/10">
+                    مستحق إضافي الساعات
+                  </th>
+                </>
+              )}
+              {overtimeFilterMode === "all" && (
+                <>
+                  <th className="p-3.5 text-center">إضافي نهار (ساعة)</th>
+                  <th className="p-3.5 text-center">إضافي ليل (ساعة)</th>
+                  <th className="p-3.5 text-center">إضافي الجمعة (ساعة)</th>
+                  <th className="p-3.5 text-center font-black text-indigo-600 dark:text-indigo-400 bg-indigo-50/20 dark:bg-indigo-950/10">
+                    إجمالي قيمة الإضافي
+                  </th>
+                </>
+              )}
+              <th className="p-3.5 text-center min-w-[120px]">
                 التحكم
               </th>
             </tr>
           </thead>
           <tbody className="divide-y divide-slate-100 dark:divide-slate-700/60">
-            {filteredRecords.length === 0 ? (
+            {displayedOvertimeItems.length === 0 ? (
               <tr>
-                <td colSpan={7} className="p-10 text-center text-slate-500 font-bold">
-                  لا توجد سجلات.
+                <td colSpan={overtimeFilterMode === "friday" ? 6 : 7} className="p-10 text-center text-slate-500 font-bold">
+                  {overtimeFilterMode === "friday"
+                    ? `لا يوجد موظفون عملوا في أيام الجمعة ضمن سجلات الحضور لشهر ${getSelectedMonthLabel()}.`
+                    : overtimeFilterMode === "extra_hours"
+                      ? `لا يوجد موظفون لديهم ساعات عمل زيادة (ليل أو نهار) ضمن سجلات الحضور لشهر ${getSelectedMonthLabel()}.`
+                      : `لا يوجد موظفون لديهم إضافي جمعة أو ساعات زيادة في سجلات الحضور لشهر ${getSelectedMonthLabel()}.`}
                 </td>
               </tr>
             ) : (
-              filteredRecords.map((rec, idx) => {
-                const dayHours = rec.overtimeHoursDay !== undefined ? rec.overtimeHoursDay : 0;
-                const nightHours = rec.overtimeHoursNight !== undefined ? rec.overtimeHoursNight : 0;
-                const fridayHours = rec.fridayOvertimeHours !== undefined ? rec.fridayOvertimeHours : 0;
+              displayedOvertimeItems.map((item, idx) => {
+                const rec = item.payrollRecord;
+                const totalExtraHours = Math.round((item.dayHours + item.nightHours) * 100) / 100;
+                const shownPay =
+                  overtimeFilterMode === "friday"
+                    ? item.fridayPay
+                    : overtimeFilterMode === "extra_hours"
+                      ? item.extraHoursPay
+                      : item.totalOvertimePay;
 
-                const emp = employees.find((e) => e.id === rec.employeeId);
-                const empName = getEmpDisplayName(rec.employeeName, rec.employeeCode || rec.employeeId);
-                const jobTitle = emp ? emp.position : (rec.position || "غير محدد");
-                
                 return (
-                  <tr key={`ot-${rec.id || idx}-${idx}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
+                  <tr key={`ot-${item.key}-${idx}`} className="hover:bg-slate-50 dark:hover:bg-slate-800/50 transition-colors">
                     <td className="p-3.5">
                       <div className="flex items-center gap-3">
-                        <div className="w-8 h-8 rounded-full bg-indigo-100 dark:bg-indigo-900/50 flex items-center justify-center font-bold text-indigo-700 dark:text-indigo-300">
-                          {empName.charAt(0)}
+                        <div className={`w-8 h-8 rounded-full flex items-center justify-center font-bold shrink-0 ${
+                          overtimeFilterMode === "friday"
+                            ? "bg-emerald-100 dark:bg-emerald-900/50 text-emerald-700 dark:text-emerald-300"
+                            : "bg-indigo-100 dark:bg-indigo-900/50 text-indigo-700 dark:text-indigo-300"
+                        }`}>
+                          {item.employeeName.charAt(0)}
                         </div>
                         <div>
                           <p className="font-extrabold text-slate-900 dark:text-white">
-                            {empName}
+                            {item.employeeName}
                           </p>
                           <p className="text-[10px] text-slate-500 font-bold">
-                            {jobTitle}
+                            {item.position} • <span className="font-mono">{item.employeeCode}</span>
                           </p>
                         </div>
                       </div>
                     </td>
+
                     <td className="p-2 text-center font-bold text-slate-800 dark:text-slate-200">
                       {isSpreadsheetMode && !isApproved ? (
                         <div className="flex items-center justify-center gap-1">
                           <input
                             type="number"
-                            value={rec.baseSalary || ""}
+                            value={item.baseSalary || ""}
                             onChange={(e) =>
-                              handleFieldChange(
-                                rec,
-                                "baseSalary",
-                                e.target.value,
-                              )
+                              handleFieldChange(rec, "baseSalary", e.target.value)
                             }
                             onFocus={(e) => e.target.select()}
                             className="w-20 p-1.5 text-center rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-xs focus:ring-1 focus:ring-blue-500 focus:outline-none dark:text-white"
                           />
                         </div>
                       ) : (
-                        rec.baseSalary.toLocaleString()
+                        item.baseSalary.toLocaleString()
                       )}
                     </td>
-                    <td className="p-2 text-center">
-                      {isSpreadsheetMode && !isApproved ? (
-                        <div className="flex items-center justify-center gap-1">
-                          <input
-                            type="number"
-                            value={dayHours || ""}
-                            onChange={(e) =>
-                              handleFieldChange(rec, "overtimeHoursDay", e.target.value)
-                            }
-                            onFocus={(e) => e.target.select()}
-                            placeholder="0"
-                            className="w-14 p-1.5 text-center rounded-lg border border-blue-200 dark:border-blue-900/60 bg-blue-50/30 dark:bg-blue-950/20 font-bold text-xs focus:ring-1 focus:ring-blue-500 focus:outline-none text-blue-600 dark:text-blue-300"
-                          />
-                        </div>
-                      ) : (
-                        <span className="font-bold text-blue-600 dark:text-blue-400">
-                          {dayHours}س <span className="text-[9px] text-slate-400 font-normal">(×{rec.overtimeRateDay || 1.5})</span>
-                        </span>
-                      )}
+
+                    {/* Columns for FRIDAY filter mode */}
+                    {overtimeFilterMode === "friday" && (
+                      <>
+                        <td className="p-2.5 text-center">
+                          <div className="flex flex-col items-center gap-1">
+                            <span className="px-2.5 py-0.5 rounded-lg bg-emerald-100 dark:bg-emerald-900/50 text-emerald-800 dark:text-emerald-200 font-extrabold text-[11px]">
+                              {item.fridayDaysCount} {item.fridayDaysCount === 1 ? "جمعة" : "أيام جمعة"}
+                            </span>
+                            {item.fridayDates.length > 0 && (
+                              <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
+                                {item.fridayDates.join(" ، ")}
+                              </span>
+                            )}
+                            {item.incompleteFridayCount > 0 && (
+                              <span className="text-[10px] text-amber-600 dark:text-amber-400 font-bold">
+                                ({item.incompleteFridayCount} بصمة دخول بدون انصراف)
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                        <td className="p-2 text-center">
+                          {isSpreadsheetMode && !isApproved ? (
+                            <input
+                              type="number"
+                              value={item.fridayHours || ""}
+                              onChange={(e) =>
+                                handleFieldChange(rec, "fridayOvertimeHours", e.target.value)
+                              }
+                              onFocus={(e) => e.target.select()}
+                              placeholder="0"
+                              className="w-16 p-1.5 text-center rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/30 dark:bg-emerald-950/20 font-bold text-xs focus:ring-1 focus:ring-emerald-500 focus:outline-none text-emerald-600 dark:text-emerald-300"
+                            />
+                          ) : (
+                            <span className="font-bold text-emerald-600 dark:text-emerald-400">
+                              {item.fridayHours}س <span className="text-[9px] text-slate-400 font-normal">(×{item.fridayRate})</span>
+                            </span>
+                          )}
+                        </td>
+                      </>
+                    )}
+
+                    {/* Columns for EXTRA HOURS (DAY & NIGHT) filter mode */}
+                    {overtimeFilterMode === "extra_hours" && (
+                      <>
+                        <td className="p-2 text-center">
+                          {isSpreadsheetMode && !isApproved ? (
+                            <input
+                              type="number"
+                              value={item.dayHours || ""}
+                              onChange={(e) =>
+                                handleFieldChange(rec, "overtimeHoursDay", e.target.value)
+                              }
+                              onFocus={(e) => e.target.select()}
+                              placeholder="0"
+                              className="w-16 p-1.5 text-center rounded-lg border border-blue-200 dark:border-blue-900/60 bg-blue-50/30 dark:bg-blue-950/20 font-bold text-xs focus:ring-1 focus:ring-blue-500 focus:outline-none text-blue-600 dark:text-blue-300"
+                            />
+                          ) : (
+                            <span className="font-bold text-blue-600 dark:text-blue-400 inline-flex items-center gap-1">
+                              <Sun className="w-3 h-3 text-amber-500" />
+                              {item.dayHours}س <span className="text-[9px] text-slate-400 font-normal">(×{item.dayRate})</span>
+                            </span>
+                          )}
+                        </td>
+                        <td className="p-2 text-center">
+                          {isSpreadsheetMode && !isApproved ? (
+                            <input
+                              type="number"
+                              value={item.nightHours || ""}
+                              onChange={(e) =>
+                                handleFieldChange(rec, "overtimeHoursNight", e.target.value)
+                              }
+                              onFocus={(e) => e.target.select()}
+                              placeholder="0"
+                              className="w-16 p-1.5 text-center rounded-lg border border-purple-200 dark:border-purple-900/60 bg-purple-50/30 dark:bg-purple-950/20 font-bold text-xs focus:ring-1 focus:ring-purple-500 focus:outline-none text-purple-600 dark:text-purple-300"
+                            />
+                          ) : (
+                            <span className="font-bold text-purple-600 dark:text-purple-400 inline-flex items-center gap-1">
+                              <Moon className="w-3 h-3 text-purple-500" />
+                              {item.nightHours}س <span className="text-[9px] text-slate-400 font-normal">(×{item.nightRate})</span>
+                            </span>
+                          )}
+                        </td>
+                        <td className="p-2.5 text-center">
+                          <div className="flex flex-col items-center gap-1">
+                            <span className="px-2.5 py-0.5 rounded-lg bg-indigo-50 dark:bg-indigo-950/50 text-indigo-700 dark:text-indigo-300 font-extrabold text-[11px]">
+                              {totalExtraHours} ساعة زيادة
+                            </span>
+                            {item.extraHoursDates.length > 0 && (
+                              <span className="text-[10px] text-slate-500 dark:text-slate-400 font-mono">
+                                {item.extraHoursDates.slice(0, 3).join(" ، ")}
+                                {item.extraHoursDates.length > 3 ? ` (+${item.extraHoursDates.length - 3})` : ""}
+                              </span>
+                            )}
+                          </div>
+                        </td>
+                      </>
+                    )}
+
+                    {/* Columns for ALL mode */}
+                    {overtimeFilterMode === "all" && (
+                      <>
+                        <td className="p-2 text-center">
+                          {isSpreadsheetMode && !isApproved ? (
+                            <input
+                              type="number"
+                              value={item.dayHours || ""}
+                              onChange={(e) =>
+                                handleFieldChange(rec, "overtimeHoursDay", e.target.value)
+                              }
+                              onFocus={(e) => e.target.select()}
+                              placeholder="0"
+                              className="w-14 p-1.5 text-center rounded-lg border border-blue-200 dark:border-blue-900/60 bg-blue-50/30 dark:bg-blue-950/20 font-bold text-xs focus:ring-1 focus:ring-blue-500 focus:outline-none text-blue-600 dark:text-blue-300"
+                            />
+                          ) : (
+                            <span className="font-bold text-blue-600 dark:text-blue-400">
+                              {item.dayHours}س <span className="text-[9px] text-slate-400 font-normal">(×{item.dayRate})</span>
+                            </span>
+                          )}
+                        </td>
+                        <td className="p-2 text-center">
+                          {isSpreadsheetMode && !isApproved ? (
+                            <input
+                              type="number"
+                              value={item.nightHours || ""}
+                              onChange={(e) =>
+                                handleFieldChange(rec, "overtimeHoursNight", e.target.value)
+                              }
+                              onFocus={(e) => e.target.select()}
+                              placeholder="0"
+                              className="w-14 p-1.5 text-center rounded-lg border border-purple-200 dark:border-purple-900/60 bg-purple-50/30 dark:bg-purple-950/20 font-bold text-xs focus:ring-1 focus:ring-purple-500 focus:outline-none text-purple-600 dark:text-purple-300"
+                            />
+                          ) : (
+                            <span className="font-bold text-purple-600 dark:text-purple-400">
+                              {item.nightHours}س <span className="text-[9px] text-slate-400 font-normal">(×{item.nightRate})</span>
+                            </span>
+                          )}
+                        </td>
+                        <td className="p-2 text-center">
+                          {isSpreadsheetMode && !isApproved ? (
+                            <input
+                              type="number"
+                              value={item.fridayHours || ""}
+                              onChange={(e) =>
+                                handleFieldChange(rec, "fridayOvertimeHours", e.target.value)
+                              }
+                              onFocus={(e) => e.target.select()}
+                              placeholder="0"
+                              className="w-14 p-1.5 text-center rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/30 dark:bg-emerald-950/20 font-bold text-xs focus:ring-1 focus:ring-emerald-500 focus:outline-none text-emerald-600 dark:text-emerald-300"
+                            />
+                          ) : (
+                            <div className="flex flex-col items-center">
+                              <span className="font-bold text-emerald-600 dark:text-emerald-400">
+                                {item.fridayHours}س <span className="text-[9px] text-slate-400 font-normal">(×{item.fridayRate})</span>
+                              </span>
+                              {item.fridayDaysCount > 0 && (
+                                <span className="text-[9px] text-slate-400">
+                                  ({item.fridayDaysCount} جمعة)
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                      </>
+                    )}
+
+                    <td className={`p-2 text-center font-black ${
+                      overtimeFilterMode === "friday"
+                        ? "text-emerald-600 dark:text-emerald-400 bg-emerald-50/20 dark:bg-emerald-950/10"
+                        : "text-indigo-600 dark:text-indigo-400 bg-indigo-50/20 dark:bg-indigo-950/10"
+                    }`}>
+                      +{shownPay.toLocaleString()} {currencySymbol}
                     </td>
-                    <td className="p-2 text-center">
-                      {isSpreadsheetMode && !isApproved ? (
-                        <div className="flex items-center justify-center gap-1">
-                          <input
-                            type="number"
-                            value={nightHours || ""}
-                            onChange={(e) =>
-                              handleFieldChange(rec, "overtimeHoursNight", e.target.value)
-                            }
-                            onFocus={(e) => e.target.select()}
-                            placeholder="0"
-                            className="w-14 p-1.5 text-center rounded-lg border border-purple-200 dark:border-purple-900/60 bg-purple-50/30 dark:bg-purple-950/20 font-bold text-xs focus:ring-1 focus:ring-purple-500 focus:outline-none text-purple-600 dark:text-purple-300"
-                          />
-                        </div>
-                      ) : (
-                        <span className="font-bold text-purple-600 dark:text-purple-400">
-                          {nightHours}س <span className="text-[9px] text-slate-400 font-normal">(×{rec.overtimeRateNight || 2.0})</span>
-                        </span>
-                      )}
-                    </td>
-                    <td className="p-2 text-center">
-                      {isSpreadsheetMode && !isApproved ? (
-                        <div className="flex items-center justify-center gap-1">
-                          <input
-                            type="number"
-                            value={fridayHours || ""}
-                            onChange={(e) =>
-                              handleFieldChange(rec, "fridayOvertimeHours", e.target.value)
-                            }
-                            onFocus={(e) => e.target.select()}
-                            placeholder="0"
-                            className="w-14 p-1.5 text-center rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/30 dark:bg-emerald-950/20 font-bold text-xs focus:ring-1 focus:ring-emerald-500 focus:outline-none text-emerald-600 dark:text-emerald-300"
-                          />
-                        </div>
-                      ) : (
-                        <span className="font-bold text-emerald-600 dark:text-emerald-400">
-                          {fridayHours}س <span className="text-[9px] text-slate-400 font-normal">(×{rec.fridayOvertimeRate || 2.0})</span>
-                        </span>
-                      )}
-                    </td>
-                    <td className="p-2 text-center font-black text-indigo-600 dark:text-indigo-400 bg-indigo-50/20 dark:bg-indigo-950/10">
-                      +{rec.overtimePay.toLocaleString()} {currencySymbol}
-                    </td>
+
                     <td className="p-3.5 text-center">
                       <button
                         disabled={isApproved}
@@ -1625,6 +2323,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                       setEditingRecord(
                         calculateRecord(editingRecord, {
                           overtimePay: Number(e.target.value),
+                          manualOvertimeOverride: true,
                         }),
                       )
                     }
@@ -1649,6 +2348,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                         setEditingRecord(
                           calculateRecord(editingRecord, {
                             overtimeHoursDay: Number(e.target.value),
+                            manualOvertimeOverride: true,
                           }),
                         )
                       }
@@ -1672,6 +2372,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                         setEditingRecord(
                           calculateRecord(editingRecord, {
                             overtimeRateDay: Number(e.target.value),
+                            manualOvertimeOverride: true,
                           }),
                         )
                       }
@@ -1696,6 +2397,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                         setEditingRecord(
                           calculateRecord(editingRecord, {
                             overtimeHoursNight: Number(e.target.value),
+                            manualOvertimeOverride: true,
                           }),
                         )
                       }
@@ -1719,6 +2421,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                         setEditingRecord(
                           calculateRecord(editingRecord, {
                             overtimeRateNight: Number(e.target.value),
+                            manualOvertimeOverride: true,
                           }),
                         )
                       }
@@ -1743,6 +2446,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                         setEditingRecord(
                           calculateRecord(editingRecord, {
                             fridayOvertimeHours: Number(e.target.value),
+                            manualOvertimeOverride: true,
                           }),
                         )
                       }
@@ -1766,6 +2470,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                         setEditingRecord(
                           calculateRecord(editingRecord, {
                             fridayOvertimeRate: Number(e.target.value),
+                            manualOvertimeOverride: true,
                           }),
                         )
                       }
