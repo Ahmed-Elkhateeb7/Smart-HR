@@ -609,45 +609,214 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     }
   };
 
+  // Helper: Convert Arabic-Indic and Persian digits to ASCII 0-9
+  const toAsciiDigits = (str: string): string => {
+    return String(str || '')
+      .replace(/[\u0660-\u0669]/g, (d) => String(d.charCodeAt(0) - 0x0660))
+      .replace(/[\u06F0-\u06F9]/g, (d) => String(d.charCodeAt(0) - 0x06F0));
+  };
+
   // Helper: Normalize header string for resilient column detection
   const normalizeHeader = (h: any): string => {
-    return String(h || '')
+    return toAsciiDigits(String(h || ''))
       .trim()
       .toLowerCase()
       .replace(/[\s_\-\.\/\\:&]+/g, '');
   };
 
-  // Helper: Resilient date parser for Excel dates, serial numbers, and diverse string formats
-  const parseDateVal = (val: any): string => {
-    if (!val) return '';
+  // Helper: Validate calendar date components
+  const isValidYMD = (y: number, m: number, d: number): boolean => {
+    if (y < 1990 || y > 2100 || m < 1 || m > 12 || d < 1 || d > 31) return false;
+    const dt = new Date(Date.UTC(y, m - 1, d));
+    return dt.getUTCFullYear() === y && dt.getUTCMonth() === m - 1 && dt.getUTCDate() === d;
+  };
+
+  // Helper: Resilient date parser for Excel serials, Date objects, and diverse string formats
+  const parseDateVal = (val: any, hint: 'dmy' | 'mdy' = 'dmy'): string => {
+    if (val === null || val === undefined || val === '') return '';
     if (val instanceof Date) {
       if (isNaN(val.getTime())) return '';
-      const y = val.getFullYear();
-      const m = String(val.getMonth() + 1).padStart(2, '0');
-      const d = String(val.getDate()).padStart(2, '0');
+      const useUTC = val.getUTCHours() === 0 && val.getUTCMinutes() === 0 && val.getUTCSeconds() === 0;
+      const y = useUTC ? val.getUTCFullYear() : val.getFullYear();
+      const m = String((useUTC ? val.getUTCMonth() : val.getMonth()) + 1).padStart(2, '0');
+      const d = String(useUTC ? val.getUTCDate() : val.getDate()).padStart(2, '0');
       return `${y}-${m}-${d}`;
     }
     if (typeof val === 'number') {
-      try {
-        const parsed = XLSX.SSF.parse_date_code(val);
-        if (parsed && parsed.y > 1990) {
-          return `${parsed.y}-${String(parsed.m).padStart(2, '0')}-${String(parsed.d).padStart(2, '0')}`;
+      // Handle YYYYMMDD integer format (e.g., 20261115)
+      if (val >= 19900101 && val <= 21001231 && Number.isInteger(val)) {
+        const s = String(val);
+        const y = parseInt(s.slice(0, 4), 10);
+        const m = parseInt(s.slice(4, 6), 10);
+        const d = parseInt(s.slice(6, 8), 10);
+        if (isValidYMD(y, m, d)) {
+          return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
         }
-      } catch {
-        // fallback
+      }
+      // Handle Excel serial date / datetime (roughly years 1968-2119)
+      if (val >= 25000 && val <= 80000) {
+        try {
+          const parsed = XLSX.SSF.parse_date_code(Math.floor(val + 1e-9));
+          if (parsed && parsed.y > 1990 && parsed.y < 2100) {
+            return `${parsed.y}-${String(parsed.m).padStart(2, '0')}-${String(parsed.d).padStart(2, '0')}`;
+          }
+        } catch {
+          // fallback
+        }
+      }
+      return '';
+    }
+
+    const str = toAsciiDigits(String(val)).trim();
+    if (!str) return '';
+
+    // Pure numeric string: YYYYMMDD or Excel serial string
+    if (/^\d{8}$/.test(str)) {
+      const y = parseInt(str.slice(0, 4), 10);
+      const m = parseInt(str.slice(4, 6), 10);
+      const d = parseInt(str.slice(6, 8), 10);
+      if (isValidYMD(y, m, d)) {
+        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
       }
     }
-    const str = String(val).trim();
-    const m1 = str.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})/);
-    if (m1) return `${m1[1]}-${m1[2].padStart(2, '0')}-${m1[3].padStart(2, '0')}`;
-    const m2 = str.match(/^(\d{1,2})[-/](\d{1,2})[-/](\d{4})/);
-    if (m2) return `${m2[3]}-${m2[2].padStart(2, '0')}-${m2[1].padStart(2, '0')}`;
+    if (/^\d{5}(\.\d+)?$/.test(str)) {
+      const num = parseFloat(str);
+      if (num >= 25000 && num <= 80000) {
+        try {
+          const parsed = XLSX.SSF.parse_date_code(Math.floor(num + 1e-9));
+          if (parsed && parsed.y > 1990 && parsed.y < 2100) {
+            return `${parsed.y}-${String(parsed.m).padStart(2, '0')}-${String(parsed.d).padStart(2, '0')}`;
+          }
+        } catch {
+          // fallback
+        }
+      }
+    }
+
+    // YYYY-MM-DD, YYYY/MM/DD, YYYY.MM.DD anywhere in string
+    const m1 = str.match(/(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/);
+    if (m1) {
+      const y = parseInt(m1[1], 10);
+      const m = parseInt(m1[2], 10);
+      const d = parseInt(m1[3], 10);
+      if (isValidYMD(y, m, d)) {
+        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      }
+    }
+
+    // DD/MM/YYYY or MM/DD/YYYY anywhere in string
+    const m2 = str.match(/(\d{1,2})[-/.](\d{1,2})[-/.](\d{4})/);
+    if (m2) {
+      const p1 = parseInt(m2[1], 10);
+      const p2 = parseInt(m2[2], 10);
+      const y = parseInt(m2[3], 10);
+      let m: number;
+      let d: number;
+      if (p2 > 12 && p1 <= 12) {
+        m = p1;
+        d = p2;
+      } else if (p1 > 12 && p2 <= 12) {
+        d = p1;
+        m = p2;
+      } else if (hint === 'mdy') {
+        m = p1;
+        d = p2;
+      } else {
+        d = p1;
+        m = p2;
+      }
+      if (isValidYMD(y, m, d)) {
+        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      }
+    }
+
+    const MONTH_MAP: Record<string, number> = {
+      jan: 1, january: 1, يناير: 1,
+      feb: 2, february: 2, فبراير: 2,
+      mar: 3, march: 3, مارس: 3,
+      apr: 4, april: 4, أبريل: 4, ابريل: 4,
+      may: 5, مايو: 5,
+      jun: 6, june: 6, يونيو: 6,
+      jul: 7, july: 7, يوليو: 7,
+      aug: 8, august: 8, أغسطس: 8, اغسطس: 8,
+      sep: 9, sept: 9, september: 9, سبتمبر: 9,
+      oct: 10, october: 10, أكتوبر: 10, اكتوبر: 10,
+      nov: 11, november: 11, نوفمبر: 11,
+      dec: 12, december: 12, ديسمبر: 12,
+    };
+
+    // 15-Nov-2026 or 15 Nov 2026
+    const mText1 = str.match(/(\d{1,2})[-\s]+([a-zA-Z\u0600-\u06FF]+)[-\s,]+(\d{2,4})/);
+    if (mText1) {
+      const d = parseInt(mText1[1], 10);
+      const m = MONTH_MAP[mText1[2].toLowerCase()];
+      let y = parseInt(mText1[3], 10);
+      if (y < 100) y += 2000;
+      if (m && isValidYMD(y, m, d)) {
+        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      }
+    }
+
+    // Nov 15, 2026
+    const mText2 = str.match(/([a-zA-Z\u0600-\u06FF]+)[-\s]+(\d{1,2})[-\s,]+(\d{2,4})/);
+    if (mText2) {
+      const m = MONTH_MAP[mText2[1].toLowerCase()];
+      const d = parseInt(mText2[2], 10);
+      let y = parseInt(mText2[3], 10);
+      if (y < 100) y += 2000;
+      if (m && isValidYMD(y, m, d)) {
+        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      }
+    }
+
+    // 2-digit year: DD/MM/YY, MM/DD/YY, or YY-MM-DD (avoid matching HH:MM:SS or IPs)
+    const mShort = str.match(/(?:^|[^\d:.])(\d{1,2})[-/.](\d{1,2})[-/.](\d{2})(?:$|[^\d:.])/);
+    if (mShort) {
+      const p1 = parseInt(mShort[1], 10);
+      const p2 = parseInt(mShort[2], 10);
+      const p3 = parseInt(mShort[3], 10);
+      let y: number;
+      let m: number;
+      let d: number;
+      if (p2 > 12 && p1 <= 12) {
+        m = p1;
+        d = p2;
+        y = 2000 + p3;
+      } else if (p1 > 12 && p2 <= 12) {
+        if (p1 >= 20 && p3 <= 12) {
+          y = 2000 + p1;
+          m = p2;
+          d = p3;
+        } else {
+          d = p1;
+          m = p2;
+          y = 2000 + p3;
+        }
+      } else if (hint === 'mdy') {
+        m = p1;
+        d = p2;
+        y = 2000 + p3;
+      } else {
+        d = p1;
+        m = p2;
+        y = 2000 + p3;
+      }
+      if (isValidYMD(y, m, d)) {
+        return `${y}-${String(m).padStart(2, '0')}-${String(d).padStart(2, '0')}`;
+      }
+    }
+
     return '';
   };
 
   // Helper: Resilient time parser for Excel time fractions, 24h & 12h formats, and Date objects
-  const parseTimeVal = (val: any): string => {
-    if (!val) return '';
+  const parseTimeVal = (val: any, formattedVal?: any): string => {
+    if (val === null || val === undefined || val === '') {
+      if (formattedVal !== undefined && formattedVal !== null && formattedVal !== '') {
+        return parseTimeVal(formattedVal);
+      }
+      return '';
+    }
     if (val instanceof Date) {
       if (isNaN(val.getTime())) return '';
       const h = String(val.getHours()).padStart(2, '0');
@@ -656,27 +825,81 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     }
     if (typeof val === 'number') {
       const frac = val >= 1 ? val - Math.floor(val) : val;
-      if (frac > 0) {
+      if (frac > 0 && frac < 1) {
         const totalMinutes = Math.round(frac * 1440);
         const h = Math.floor(totalMinutes / 60) % 24;
         const m = totalMinutes % 60;
         return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
       }
+      if (val === 0 && typeof formattedVal === 'string' && formattedVal.includes(':')) {
+        return '00:00';
+      }
+      return '';
     }
-    const str = String(val).trim();
+    const str = toAsciiDigits(String(val)).trim();
     if (str === '-' || str === '--:--' || str === '') return '';
-    const m = str.match(/(\d{1,2}):(\d{2})/);
+    // Check numeric serial string with decimal (e.g., "46341.3368" or "0.3368")
+    if (/^\d*(\.\d+)$/.test(str)) {
+      const num = parseFloat(str);
+      if (!isNaN(num)) {
+        const frac = num >= 1 ? num - Math.floor(num) : num;
+        if (frac > 0 && frac < 1) {
+          const totalMinutes = Math.round(frac * 1440);
+          const h = Math.floor(totalMinutes / 60) % 24;
+          const m = totalMinutes % 60;
+          return `${String(h).padStart(2, '0')}:${String(m).padStart(2, '0')}`;
+        }
+      }
+    }
+    const m = str.match(/(\d{1,2}):(\d{2})(?::\d{2})?(?:\s*(am|pm|ص|م|صباحا?|مساءً?))?/i);
     if (m) {
       let h = parseInt(m[1], 10);
-      const min = m[2];
-      if (/pm|مساء/i.test(str) && h < 12) h += 12;
-      if (/am|صباح/i.test(str) && h === 12) h = 0;
-      return `${String(h).padStart(2, '0')}:${min}`;
+      const min = parseInt(m[2], 10);
+      if (h > 23 || min > 59) return '';
+      const meridiem = (m[3] || '').toLowerCase();
+      if ((meridiem === 'pm' || meridiem.startsWith('مساء') || meridiem === 'م') && h < 12) {
+        h += 12;
+      } else if ((meridiem === 'am' || meridiem.startsWith('صباح') || meridiem === 'ص') && h === 12) {
+        h = 0;
+      } else if (/pm|مساء/i.test(str) && h < 12) {
+        h += 12;
+      } else if (/am|صباح/i.test(str) && h === 12) {
+        h = 0;
+      }
+      return `${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`;
     }
     return '';
   };
 
-  // Helper: Detect column indices from header row
+  // Helper: Extract all times from a cell (handles multiple punches in one cell like "08:05 16:30")
+  const extractAllTimes = (val: any, formattedVal?: any): string[] => {
+    if (typeof val === 'number' || val instanceof Date) {
+      const t = parseTimeVal(val, formattedVal);
+      return t ? [t] : [];
+    }
+    const str = toAsciiDigits(String(val ?? '')).trim();
+    if (!str || str === '-' || str === '--:--') return [];
+    const matches = Array.from(
+      str.matchAll(/(\d{1,2}):(\d{2})(?::\d{2})?(?:\s*(am|pm|ص|م|صباحا?|مساءً?))?/gi)
+    );
+    if (matches.length <= 1) {
+      const single = parseTimeVal(val, formattedVal);
+      return single ? [single] : [];
+    }
+    const results: string[] = [];
+    for (const m of matches) {
+      let h = parseInt(m[1], 10);
+      const min = parseInt(m[2], 10);
+      if (h > 23 || min > 59) continue;
+      const meridiem = (m[3] || '').toLowerCase();
+      if ((meridiem === 'pm' || meridiem.startsWith('مساء') || meridiem === 'م') && h < 12) h += 12;
+      if ((meridiem === 'am' || meridiem.startsWith('صباح') || meridiem === 'ص') && h === 12) h = 0;
+      results.push(`${String(h).padStart(2, '0')}:${String(min).padStart(2, '0')}`);
+    }
+    return results;
+  };
+
+  // Helper: Detect column indices from header row with proper precedence
   const detectHeaderIndices = (headerRow: any[]) => {
     let idCol = -1;
     let nameCol = -1;
@@ -686,36 +909,104 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     let checkOutCol = -1;
     let timeCol = -1;
     let deptCol = -1;
+    let stateCol = -1;
 
     headerRow.forEach((col, idx) => {
       const n = normalizeHeader(col);
-      if (!n) return;
+      if (!n || n.length > 45) return;
 
+      const isSerialIndex =
+        n === 'م' ||
+        n === 'sn' ||
+        n === 'srno' ||
+        n.includes('تسلسل') ||
+        n.includes('serial');
+      if (isSerialIndex) return;
+
+      // 1. Combined Date + Time columns (must be checked BEFORE individual date/time/checkIn)
+      if (
+        dateTimeCol === -1 &&
+        ((n.includes('تاريخ') && n.includes('وقت')) ||
+          (n.includes('date') && n.includes('time')) ||
+          n.includes('datetime') ||
+          n.includes('timestamp') ||
+          n.includes('checktime') ||
+          n.includes('punchtime') ||
+          n.includes('clocktime') ||
+          n.includes('logtime') ||
+          n.includes('recordtime') ||
+          n === 'وقتالبصمة' ||
+          n === 'توقيتالبصمة')
+      ) {
+        dateTimeCol = idx;
+        return;
+      }
+
+      // 2. Employee ID / Code columns
       if (
         idCol === -1 &&
         (n.includes('كود') ||
-          n.includes('رقم') ||
+          n.includes('رقمالموظف') ||
+          n.includes('الرقمالوظيفي') ||
+          n.includes('رقمالبصمة') ||
           n.includes('معرف') ||
-          n.includes('رمز') ||
           n.includes('userid') ||
           n.includes('empid') ||
           n.includes('employeeid') ||
           n.includes('employeecode') ||
           n.includes('empcode') ||
+          n.includes('empno') ||
+          n.includes('empnum') ||
           n.includes('badgenumber') ||
           n.includes('acno') ||
+          n.includes('enroll') ||
+          n.includes('cardno') ||
+          n.includes('staffid') ||
+          n.includes('staffno') ||
           n === 'id' ||
           n === 'pin' ||
           n === 'code' ||
-          n === 'no')
+          n === 'no' ||
+          n === 'الرقم' ||
+          n === 'رقم')
       ) {
         idCol = idx;
         return;
       }
+
+      // 3. Employee Name columns
       if (nameCol === -1 && (n.includes('اسم') || n.includes('name'))) {
         nameCol = idx;
         return;
       }
+
+      // 4. Status / State columns (must be checked BEFORE checkIn/checkOut so "حالة الحضور" is NOT checkIn)
+      if (
+        stateCol === -1 &&
+        (n.includes('حالة') ||
+          n.includes('نوعالحركة') ||
+          n.includes('status') ||
+          n.includes('state') ||
+          n === 'type')
+      ) {
+        stateCol = idx;
+        return;
+      }
+
+      // 5. Pure Date columns (must be checked BEFORE checkIn/checkOut so "تاريخ الحضور" / "تاريخ الدخول" is dateCol!)
+      if (
+        dateCol === -1 &&
+        (n.includes('تاريخ') ||
+          n.includes('تأريخ') ||
+          n.includes('date') ||
+          n === 'day' ||
+          n === 'اليوم')
+      ) {
+        dateCol = idx;
+        return;
+      }
+
+      // 6. Check-In columns
       if (
         checkInCol === -1 &&
         (n.includes('حضور') ||
@@ -724,11 +1015,15 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
           n.includes('timein') ||
           n.includes('clockin') ||
           n.includes('firstin') ||
-          n === 'in')
+          n.includes('onduty') ||
+          n === 'in' ||
+          n === 'in1')
       ) {
         checkInCol = idx;
         return;
       }
+
+      // 7. Check-Out columns
       if (
         checkOutCol === -1 &&
         (n.includes('انصراف') ||
@@ -737,36 +1032,24 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
           n.includes('timeout') ||
           n.includes('clockout') ||
           n.includes('lastout') ||
-          n === 'out')
+          n.includes('offduty') ||
+          n === 'out' ||
+          n === 'out1')
       ) {
         checkOutCol = idx;
         return;
       }
-      if (
-        dateTimeCol === -1 &&
-        ((n.includes('تاريخ') && n.includes('وقت')) ||
-          (n.includes('date') && n.includes('time')) ||
-          n.includes('datetime') ||
-          n.includes('timestamp') ||
-          n.includes('checktime'))
-      ) {
-        dateTimeCol = idx;
-        return;
-      }
-      if (
-        dateCol === -1 &&
-        (n.includes('تاريخ') || n.includes('date') || n === 'day' || n === 'اليوم')
-      ) {
-        dateCol = idx;
-        return;
-      }
+
+      // 8. Time columns (may contain either pure time OR full date+time!)
       if (
         timeCol === -1 &&
-        (n.includes('وقت') || n.includes('ساعة') || n.includes('time'))
+        (n.includes('وقت') || n.includes('ساعة') || n.includes('توقيت') || n.includes('time'))
       ) {
         timeCol = idx;
         return;
       }
+
+      // 9. Department columns
       if (
         deptCol === -1 &&
         (n.includes('قسم') ||
@@ -781,71 +1064,276 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       }
     });
 
-    return { idCol, nameCol, dateCol, dateTimeCol, checkInCol, checkOutCol, timeCol, deptCol };
+    let matchedCount = 0;
+    let score = 0;
+    if (idCol !== -1) { matchedCount++; score += 3; }
+    if (nameCol !== -1) { matchedCount++; score += 1; }
+    if (dateCol !== -1) { matchedCount++; score += 2; }
+    if (dateTimeCol !== -1) { matchedCount++; score += 2; }
+    if (checkInCol !== -1) { matchedCount++; score += 2; }
+    if (checkOutCol !== -1) { matchedCount++; score += 2; }
+    if (timeCol !== -1) { matchedCount++; score += 1; }
+    if (deptCol !== -1) { matchedCount++; score += 1; }
+    if (stateCol !== -1) { matchedCount++; score += 1; }
+
+    return {
+      idCol,
+      nameCol,
+      dateCol,
+      dateTimeCol,
+      checkInCol,
+      checkOutCol,
+      timeCol,
+      deptCol,
+      stateCol,
+      matchedCount,
+      score,
+    };
   };
 
-  // Helper: Auto-parse rows without headers
-  const autoParseRowCells = (row: any[]) => {
+  // Helper: Find best header row across first 25 rows (avoids report title false positives)
+  const findBestHeaderRow = (rawRows: any[][]) => {
+    let bestIdx = -1;
+    let bestDet = detectHeaderIndices([]);
+
+    const limit = Math.min(25, rawRows.length);
+    for (let r = 0; r < limit; r++) {
+      const testRow = rawRows[r];
+      if (!Array.isArray(testRow)) continue;
+      const nonEmptyCount = testRow.filter((c) => c !== '' && c !== null && c !== undefined).length;
+      if (nonEmptyCount < 2) continue;
+
+      const det = detectHeaderIndices(testRow);
+      const isValidHeader =
+        det.matchedCount >= 2 &&
+        (det.idCol !== -1 ||
+          det.dateCol !== -1 ||
+          det.dateTimeCol !== -1 ||
+          det.checkInCol !== -1 ||
+          det.checkOutCol !== -1 ||
+          det.timeCol !== -1);
+
+      if (isValidHeader && det.score > bestDet.score) {
+        bestIdx = r;
+        bestDet = det;
+      }
+    }
+
+    // Look for a single unambiguous report-level banner date above the table header
+    let bannerDate = '';
+    if (bestIdx > 0) {
+      const bannerDates = new Set<string>();
+      for (let r = 0; r < bestIdx; r++) {
+        const row = rawRows[r];
+        if (!Array.isArray(row)) continue;
+        for (const cell of row) {
+          if (cell === '' || cell == null) continue;
+          const str = toAsciiDigits(String(cell));
+          const allMatches = str.match(
+            /(\d{4}[-/.]\d{1,2}[-/.]\d{1,2}|\d{1,2}[-/.]\d{1,2}[-/.]\d{2,4})/g
+          );
+          if (allMatches) {
+            allMatches.forEach((m) => {
+              const parsed = parseDateVal(m);
+              if (parsed) bannerDates.add(parsed);
+            });
+          } else {
+            const parsed = parseDateVal(cell);
+            if (parsed) bannerDates.add(parsed);
+          }
+        }
+      }
+      if (bannerDates.size === 1) {
+        bannerDate = Array.from(bannerDates)[0];
+      }
+    }
+
+    return { headerIdx: bestIdx, detected: bestDet, bannerDate };
+  };
+
+  // Helper: Scan date/datetime columns across rows to detect DD/MM vs MM/DD consistently
+  const detectColumnDateHint = (
+    rawRows: any[][],
+    formattedRows: any[][],
+    startRow: number,
+    colIndices: number[]
+  ): 'dmy' | 'mdy' => {
+    const validCols = colIndices.filter((c) => c >= 0);
+    for (let r = startRow; r < rawRows.length; r++) {
+      const colsToCheck =
+        validCols.length > 0 ? validCols : Array.from({ length: rawRows[r]?.length || 0 }, (_, i) => i);
+      for (const c of colsToCheck) {
+        const candidates = [rawRows[r]?.[c], formattedRows[r]?.[c]];
+        for (const val of candidates) {
+          if (typeof val !== 'string') continue;
+          const str = toAsciiDigits(val).trim();
+          const m = str.match(/(\d{1,2})[-/.](\d{1,2})[-/.](\d{2,4})/);
+          if (m) {
+            const p1 = parseInt(m[1], 10);
+            const p2 = parseInt(m[2], 10);
+            if (p2 > 12 && p1 <= 12) return 'mdy';
+            if (p1 > 12 && p2 <= 12) return 'dmy';
+          }
+        }
+      }
+    }
+    return 'dmy';
+  };
+
+  // Helper: Auto-parse rows without headers (extracts BOTH date and time from combined cells!)
+  const autoParseRowCells = (
+    rawRow: any[],
+    formattedRow?: any[],
+    dateHint: 'dmy' | 'mdy' = 'dmy'
+  ) => {
     let id = '';
     let name = '';
     let dept = '';
     let dateStr = '';
     const times: string[] = [];
 
-    for (const cell of row) {
-      if (cell == null || cell === '') continue;
+    for (let c = 0; c < rawRow.length; c++) {
+      const cell = rawRow[c];
+      const fmtCell = formattedRow?.[c];
+      if ((cell == null || cell === '') && (fmtCell == null || fmtCell === '')) continue;
 
       if (cell instanceof Date) {
-        const d = parseDateVal(cell);
+        const d = parseDateVal(cell, dateHint);
         if (d && !dateStr) dateStr = d;
-        const t = parseTimeVal(cell);
+        const t = parseTimeVal(cell, fmtCell);
         if (t && t !== '00:00') times.push(t);
         continue;
       }
 
       if (typeof cell === 'number') {
-        if (cell > 30000 && cell < 60000 && !dateStr) {
-          const d = parseDateVal(cell);
-          if (d) {
+        if (cell >= 25000 && cell <= 80000) {
+          const d = parseDateVal(cell, dateHint);
+          if (d && !dateStr) dateStr = d;
+          const t = parseTimeVal(cell, fmtCell);
+          if (t) times.push(t);
+          if (d || t) continue;
+        }
+        if (cell >= 19900101 && cell <= 21001231 && Number.isInteger(cell)) {
+          const d = parseDateVal(cell, dateHint);
+          if (d && !dateStr) {
             dateStr = d;
             continue;
           }
         }
         if (cell > 0 && cell < 1) {
-          const t = parseTimeVal(cell);
+          const t = parseTimeVal(cell, fmtCell);
           if (t) {
             times.push(t);
             continue;
           }
         }
-        if (!id) {
+        if (!id && Number.isInteger(cell) && cell > 0) {
           id = String(cell);
           continue;
         }
       }
 
-      const str = String(cell).trim();
-      const dVal = parseDateVal(str);
-      if (dVal && !dateStr) {
-        dateStr = dVal;
-        continue;
+      const str = toAsciiDigits(String(cell ?? fmtCell ?? '')).trim();
+      if (!str) continue;
+
+      // Try extracting BOTH date AND time from combined datetime strings (e.g. "2026-11-15 08:05:12")
+      const dVal = parseDateVal(str, dateHint) || (fmtCell ? parseDateVal(fmtCell, dateHint) : '');
+      const tVals = extractAllTimes(str, fmtCell);
+
+      if (dVal && !dateStr) dateStr = dVal;
+      if (tVals.length > 0) {
+        times.push(...tVals);
       }
-      const tVal = parseTimeVal(str);
-      if (tVal) {
-        times.push(tVal);
-        continue;
-      }
+      if (dVal || tVals.length > 0) continue;
+
       if (/^[\d]+$/.test(str) && !id) {
         id = str;
         continue;
       }
-      if (/[\u0600-\u06FFa-zA-Z]/.test(str) && !name && str.length >= 2) {
+      if (
+        /[\u0600-\u06FFa-zA-Z]/.test(str) &&
+        !name &&
+        str.length >= 2 &&
+        !['c/in', 'c/out', 'in', 'out', 'checkin', 'checkout'].includes(str.toLowerCase())
+      ) {
         name = str;
         continue;
       }
     }
 
     return { id, name, dept, dateStr, times };
+  };
+
+  // Helper: Decode HTML entities and text buffer (UTF-8 / UTF-16 / Windows-1256)
+  const decodeSpreadsheetTextBuffer = (buffer: ArrayBuffer): string => {
+    const bytes = new Uint8Array(buffer);
+    if (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xfe) {
+      return new TextDecoder('utf-16le').decode(buffer);
+    }
+    if (bytes.length >= 2 && bytes[0] === 0xfe && bytes[1] === 0xff) {
+      return new TextDecoder('utf-16be').decode(buffer);
+    }
+    let text = '';
+    try {
+      const utfText = new TextDecoder('utf-8').decode(buffer);
+      if (!utfText.includes('\uFFFD')) {
+        text = utfText;
+      } else {
+        text = new TextDecoder('windows-1256').decode(buffer);
+      }
+    } catch {
+      text = new TextDecoder('windows-1256').decode(buffer);
+    }
+
+    // Decode numeric HTML character references if file is an HTML-table .xls
+    if (/<(table|tr|td|th|html)\b/i.test(text) && /&#\d+;/.test(text)) {
+      text = text
+        .replace(/&#(\d+);/g, (_, code) => String.fromCharCode(parseInt(code, 10)))
+        .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+    }
+    return text;
+  };
+
+  // Helper: Read .xls, .xlsx, or .csv into raw & formatted row matrices without timezone bugs
+  const readSpreadsheetSheets = async (
+    file: File,
+    ext: string
+  ): Promise<{ sheetName: string; rawRows: any[][]; formattedRows: any[][] }[]> => {
+    const buffer = await file.arrayBuffer();
+    const bytes = new Uint8Array(buffer);
+    const isOle2 =
+      bytes.length >= 4 &&
+      bytes[0] === 0xd0 &&
+      bytes[1] === 0xcf &&
+      bytes[2] === 0x11 &&
+      bytes[3] === 0xe0;
+    const isZip =
+      bytes.length >= 4 &&
+      bytes[0] === 0x50 &&
+      bytes[1] === 0x4b &&
+      bytes[2] === 0x03 &&
+      bytes[3] === 0x04;
+
+    let wb: XLSX.WorkBook;
+    if (ext !== 'csv' && (isOle2 || isZip)) {
+      wb = XLSX.read(buffer, { type: 'array', cellDates: false });
+    } else {
+      const text = decodeSpreadsheetTextBuffer(buffer);
+      wb = XLSX.read(text, { type: 'string', cellDates: false });
+    }
+
+    return wb.SheetNames.map((sheetName) => {
+      const ws = wb.Sheets[sheetName];
+      return {
+        sheetName,
+        rawRows: ws
+          ? XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, defval: '', raw: true })
+          : [],
+        formattedRows: ws
+          ? XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, defval: '', raw: false })
+          : [],
+      };
+    });
   };
 
   // Download Sample Attendance Template (Excel .xlsx)
@@ -877,7 +1365,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     triggerNotification('تم تحميل نموذج إكسيل لاستيراد سجلات الحضور بنجاح.');
   };
 
-  // Main multi-format attendance importer (CSV, XLS, XLSX, DAT, TXT)
+  // Main multi-format attendance importer (CSV, XLS, XLSX, DAT, ABT, TXT)
   const handleImportAttendanceFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files;
     if (!fileList || fileList.length === 0) return;
@@ -889,14 +1377,14 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     const userPunchesMap = new Map<
       string,
       {
-        punches: { dt: Date; dateStr: string; timeStr: string }[];
+        punches: { dt: Date; dateStr: string; timeStr: string; punchType?: 'in' | 'out' }[];
         rawId: string;
         extractedName?: string;
         department?: string;
       }
     >();
 
-    // Direct daily records from Excel or CSV files with separate CheckIn / CheckOut columns
+    // Direct daily records from Excel or CSV files with CheckIn / CheckOut columns
     const directDailyRecords: {
       rawId: string;
       extractedName?: string;
@@ -909,6 +1397,236 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
 
     const fileFormatsSet = new Set<string>();
 
+    // Helper: Detect in/out hint from filename or state cell
+    const getFilePunchHint = (fname: string): 'in' | 'out' | undefined => {
+      const lower = fname.toLowerCase();
+      if (
+        lower.includes('attlog1') ||
+        /\b(out|exit)\b/.test(lower) ||
+        lower.includes('خروج') ||
+        lower.includes('انصراف')
+      ) {
+        return 'out';
+      }
+      if (
+        /\b(in|entry)\b/.test(lower) ||
+        lower.includes('دخول') ||
+        lower.includes('حضور')
+      ) {
+        return 'in';
+      }
+      return undefined;
+    };
+
+    const parseStateHint = (stateVal: any): 'in' | 'out' | undefined => {
+      const s = String(stateVal || '').trim().toLowerCase();
+      if (!s) return undefined;
+      if (
+        s.includes('out') ||
+        s.includes('خروج') ||
+        s.includes('انصراف') ||
+        s === '1' ||
+        s === 'c/out'
+      ) {
+        return 'out';
+      }
+      if (
+        s.includes('in') ||
+        s.includes('دخول') ||
+        s.includes('حضور') ||
+        s === '0' ||
+        s === 'c/in'
+      ) {
+        return 'in';
+      }
+      return undefined;
+    };
+
+    // Shared processor for tabular sheets (.xls, .xlsx, .csv)
+    const processTabularSheet = (
+      rawRows: any[][],
+      formattedRows: any[][],
+      fileName: string,
+      formatDesc: string
+    ) => {
+      if (!rawRows || rawRows.length === 0) return;
+
+      const filePunchHint = getFilePunchHint(fileName);
+      const { headerIdx, detected, bannerDate } = findBestHeaderRow(rawRows);
+      const startRow = headerIdx !== -1 ? headerIdx + 1 : 0;
+
+      const dateHint = detectColumnDateHint(rawRows, formattedRows, startRow, [
+        detected.dateCol,
+        detected.dateTimeCol,
+        detected.timeCol,
+        detected.checkInCol,
+        detected.checkOutCol,
+      ]);
+
+      for (let r = startRow; r < rawRows.length; r++) {
+        const rawRow = rawRows[r];
+        const fmtRow = formattedRows[r] || [];
+        if (!Array.isArray(rawRow) || rawRow.every((c) => c === '' || c == null)) continue;
+
+        if (headerIdx !== -1) {
+          const rawIdCell = detected.idCol !== -1 ? rawRow[detected.idCol] : '';
+          const rawId =
+            detected.idCol !== -1
+              ? toAsciiDigits(String(rawIdCell ?? ''))
+                  .trim()
+                  .replace(/[\uFFFD\?]/g, '')
+              : '';
+          const extractedName =
+            detected.nameCol !== -1 ? String(rawRow[detected.nameCol] ?? '').trim() : undefined;
+          const department =
+            detected.deptCol !== -1 ? String(rawRow[detected.deptCol] ?? '').trim() : undefined;
+          const stateHint =
+            detected.stateCol !== -1 ? parseStateHint(rawRow[detected.stateCol]) : undefined;
+          const punchHint = stateHint || filePunchHint;
+
+          // Resolve date rigorously from ALL possible cells before falling back
+          let dateStr = '';
+          const priorityCols = [
+            detected.dateCol,
+            detected.dateTimeCol,
+            detected.timeCol,
+            detected.checkInCol,
+            detected.checkOutCol,
+          ];
+          for (const colIdx of priorityCols) {
+            if (colIdx === -1) continue;
+            dateStr =
+              parseDateVal(rawRow[colIdx], dateHint) ||
+              parseDateVal(fmtRow[colIdx], dateHint);
+            if (dateStr) break;
+          }
+          // Scan any remaining columns in the row if date still not found
+          if (!dateStr) {
+            for (let c = 0; c < rawRow.length; c++) {
+              if (c === detected.idCol || c === detected.nameCol || c === detected.deptCol) continue;
+              dateStr =
+                parseDateVal(rawRow[c], dateHint) || parseDateVal(fmtRow[c], dateHint);
+              if (dateStr) break;
+            }
+          }
+          if (!dateStr && bannerDate) {
+            dateStr = bannerDate;
+          }
+          if (!dateStr) {
+            dateStr = selectedDate || getTodayDateString();
+          }
+
+          // Case 1: Sheet has CheckIn / CheckOut columns
+          if (detected.checkInCol !== -1 || detected.checkOutCol !== -1) {
+            const inTimes =
+              detected.checkInCol !== -1
+                ? extractAllTimes(rawRow[detected.checkInCol], fmtRow[detected.checkInCol])
+                : [];
+            const outTimes =
+              detected.checkOutCol !== -1
+                ? extractAllTimes(rawRow[detected.checkOutCol], fmtRow[detected.checkOutCol])
+                : [];
+
+            let checkIn = inTimes[0] || '';
+            let checkOut = outTimes[outTimes.length - 1] || '';
+
+            // If CheckOut column is absent/empty, and CheckIn cell held two times ("08:05 16:30")
+            if (!checkOut && inTimes.length >= 2) {
+              checkOut = inTimes[inTimes.length - 1];
+            }
+
+            if (rawId && (checkIn || checkOut)) {
+              totalLogsParsed += (checkIn ? 1 : 0) + (checkOut ? 1 : 0);
+              directDailyRecords.push({
+                rawId,
+                extractedName: extractedName || undefined,
+                department: department || undefined,
+                date: dateStr,
+                checkIn: checkIn || '-',
+                checkOut: checkOut || '-',
+                notes: `تم الاستيراد من ${formatDesc} (${fileName})`,
+              });
+              continue;
+            }
+          }
+
+          // Case 2: Punch-log format (DateTime column or Time column)
+          let punchTimes: string[] = [];
+          if (detected.dateTimeCol !== -1) {
+            punchTimes = extractAllTimes(
+              rawRow[detected.dateTimeCol],
+              fmtRow[detected.dateTimeCol]
+            );
+          }
+          if (punchTimes.length === 0 && detected.timeCol !== -1) {
+            punchTimes = extractAllTimes(rawRow[detected.timeCol], fmtRow[detected.timeCol]);
+          }
+
+          if (rawId && punchTimes.length > 0) {
+            if (!userPunchesMap.has(rawId)) {
+              userPunchesMap.set(rawId, { punches: [], rawId, extractedName, department });
+            }
+            const rec = userPunchesMap.get(rawId)!;
+            if (extractedName && !rec.extractedName) rec.extractedName = extractedName;
+            if (department && !rec.department) rec.department = department;
+
+            for (const pTime of punchTimes) {
+              totalLogsParsed++;
+              const punchDt = new Date(`${dateStr}T${pTime}:00`);
+              if (!isNaN(punchDt.getTime())) {
+                rec.punches.push({
+                  dt: punchDt,
+                  dateStr,
+                  timeStr: pTime,
+                  punchType: punchHint,
+                });
+              }
+            }
+            continue;
+          }
+        }
+
+        // Fallback: No header or row didn't match header columns
+        const autoParsed = autoParseRowCells(rawRow, fmtRow, dateHint);
+        if (autoParsed.id && autoParsed.times.length > 0) {
+          const dateStr =
+            autoParsed.dateStr || bannerDate || selectedDate || getTodayDateString();
+          if (autoParsed.times.length >= 2) {
+            totalLogsParsed += autoParsed.times.length;
+            directDailyRecords.push({
+              rawId: autoParsed.id,
+              extractedName: autoParsed.name || undefined,
+              department: autoParsed.dept || undefined,
+              date: dateStr,
+              checkIn: autoParsed.times[0],
+              checkOut: autoParsed.times[autoParsed.times.length - 1],
+              notes: `تم الاستيراد من ${formatDesc} (${fileName})`,
+            });
+          } else if (autoParsed.times.length === 1) {
+            totalLogsParsed++;
+            if (!userPunchesMap.has(autoParsed.id)) {
+              userPunchesMap.set(autoParsed.id, {
+                punches: [],
+                rawId: autoParsed.id,
+                extractedName: autoParsed.name,
+                department: autoParsed.dept,
+              });
+            }
+            const rec = userPunchesMap.get(autoParsed.id)!;
+            const punchDt = new Date(`${dateStr}T${autoParsed.times[0]}:00`);
+            if (!isNaN(punchDt.getTime())) {
+              rec.punches.push({
+                dt: punchDt,
+                dateStr,
+                timeStr: autoParsed.times[0],
+                punchType: filePunchHint,
+              });
+            }
+          }
+        }
+      }
+    };
+
     for (const file of filesArray) {
       const fileNameLower = file.name.toLowerCase();
       const ext = fileNameLower.split('.').pop() || '';
@@ -917,154 +1635,9 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       if (ext === 'xlsx' || ext === 'xls') {
         fileFormatsSet.add('Excel (.xls / .xlsx)');
         try {
-          const buffer = await file.arrayBuffer();
-          const wb = XLSX.read(buffer, { type: 'array', cellDates: true });
-
-          for (const sheetName of wb.SheetNames) {
-            const ws = wb.Sheets[sheetName];
-            if (!ws) continue;
-            const rows = XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, defval: '' });
-            if (!rows || rows.length === 0) continue;
-
-            // Locate header row within first 5 rows
-            let headerIdx = -1;
-            let detected = {
-              idCol: -1,
-              nameCol: -1,
-              dateCol: -1,
-              dateTimeCol: -1,
-              checkInCol: -1,
-              checkOutCol: -1,
-              timeCol: -1,
-              deptCol: -1,
-            };
-
-            for (let r = 0; r < Math.min(5, rows.length); r++) {
-              const testRow = rows[r];
-              if (!Array.isArray(testRow)) continue;
-              const det = detectHeaderIndices(testRow);
-              if (
-                det.idCol !== -1 ||
-                det.dateTimeCol !== -1 ||
-                det.checkInCol !== -1 ||
-                det.timeCol !== -1
-              ) {
-                headerIdx = r;
-                detected = det;
-                break;
-              }
-            }
-
-            const startRow = headerIdx !== -1 ? headerIdx + 1 : 0;
-
-            for (let r = startRow; r < rows.length; r++) {
-              const row = rows[r];
-              if (!Array.isArray(row) || row.every((c) => c === '' || c == null)) continue;
-
-              // Case A: Header-based parsing
-              if (headerIdx !== -1) {
-                const rawId =
-                  detected.idCol !== -1
-                    ? String(row[detected.idCol] ?? '')
-                        .trim()
-                        .replace(/[\uFFFD\?]/g, '')
-                    : '';
-                const extractedName =
-                  detected.nameCol !== -1 ? String(row[detected.nameCol] ?? '').trim() : undefined;
-                const department =
-                  detected.deptCol !== -1 ? String(row[detected.deptCol] ?? '').trim() : undefined;
-
-                let dateStr = '';
-                if (detected.dateCol !== -1) {
-                  dateStr = parseDateVal(row[detected.dateCol]);
-                }
-                if (!dateStr && detected.dateTimeCol !== -1) {
-                  dateStr = parseDateVal(row[detected.dateTimeCol]);
-                }
-                if (!dateStr) {
-                  dateStr = selectedDate || getTodayDateString();
-                }
-
-                // If sheet has separate CheckIn / CheckOut columns (Direct Attendance Sheet format):
-                if (detected.checkInCol !== -1 || detected.checkOutCol !== -1) {
-                  const checkIn =
-                    detected.checkInCol !== -1 ? parseTimeVal(row[detected.checkInCol]) : '';
-                  const checkOut =
-                    detected.checkOutCol !== -1 ? parseTimeVal(row[detected.checkOutCol]) : '';
-
-                  if (rawId && (checkIn || checkOut)) {
-                    totalLogsParsed += (checkIn ? 1 : 0) + (checkOut ? 1 : 0);
-                    directDailyRecords.push({
-                      rawId,
-                      extractedName: extractedName || undefined,
-                      department: department || undefined,
-                      date: dateStr,
-                      checkIn: checkIn || '-',
-                      checkOut: checkOut || '-',
-                      notes: `تم الاستيراد من ملف إكسيل (${file.name})`,
-                    });
-                    continue;
-                  }
-                }
-
-                // If sheet is punch-log format (DateTime column or Time column):
-                let punchTime = '';
-                if (detected.dateTimeCol !== -1) {
-                  punchTime = parseTimeVal(row[detected.dateTimeCol]);
-                } else if (detected.timeCol !== -1) {
-                  punchTime = parseTimeVal(row[detected.timeCol]);
-                }
-
-                if (rawId && punchTime) {
-                  totalLogsParsed++;
-                  if (!userPunchesMap.has(rawId)) {
-                    userPunchesMap.set(rawId, { punches: [], rawId, extractedName, department });
-                  }
-                  const rec = userPunchesMap.get(rawId)!;
-                  if (extractedName && !rec.extractedName) rec.extractedName = extractedName;
-                  if (department && !rec.department) rec.department = department;
-
-                  const punchDt = new Date(`${dateStr}T${punchTime}:00`);
-                  if (!isNaN(punchDt.getTime())) {
-                    rec.punches.push({ dt: punchDt, dateStr, timeStr: punchTime });
-                  }
-                  continue;
-                }
-              }
-
-              // Case B: No header or unstructured row scan fallback
-              const autoParsed = autoParseRowCells(row);
-              if (autoParsed.id && (autoParsed.times.length > 0 || autoParsed.dateStr)) {
-                const dateStr = autoParsed.dateStr || selectedDate || getTodayDateString();
-                if (autoParsed.times.length >= 2) {
-                  totalLogsParsed += 2;
-                  directDailyRecords.push({
-                    rawId: autoParsed.id,
-                    extractedName: autoParsed.name || undefined,
-                    department: autoParsed.dept || undefined,
-                    date: dateStr,
-                    checkIn: autoParsed.times[0],
-                    checkOut: autoParsed.times[1],
-                    notes: `تم الاستيراد من ملف (${file.name})`,
-                  });
-                } else if (autoParsed.times.length === 1) {
-                  totalLogsParsed++;
-                  if (!userPunchesMap.has(autoParsed.id)) {
-                    userPunchesMap.set(autoParsed.id, {
-                      punches: [],
-                      rawId: autoParsed.id,
-                      extractedName: autoParsed.name,
-                      department: autoParsed.dept,
-                    });
-                  }
-                  const rec = userPunchesMap.get(autoParsed.id)!;
-                  const punchDt = new Date(`${dateStr}T${autoParsed.times[0]}:00`);
-                  if (!isNaN(punchDt.getTime())) {
-                    rec.punches.push({ dt: punchDt, dateStr, timeStr: autoParsed.times[0] });
-                  }
-                }
-              }
-            }
+          const sheets = await readSpreadsheetSheets(file, ext);
+          for (const sheet of sheets) {
+            processTabularSheet(sheet.rawRows, sheet.formattedRows, file.name, 'ملف إكسيل');
           }
         } catch (err) {
           console.error('Error reading Excel file:', err);
@@ -1075,158 +1648,9 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       else if (ext === 'csv') {
         fileFormatsSet.add('CSV');
         try {
-          const buffer = await file.arrayBuffer();
-          let text = '';
-          try {
-            // First try UTF-8
-            const utfText = new TextDecoder('utf-8').decode(buffer);
-            if (!utfText.includes('\uFFFD')) {
-              text = utfText;
-            } else {
-              // Try windows-1256 for Arabic CSV files exported from older systems
-              text = new TextDecoder('windows-1256').decode(buffer);
-            }
-          } catch {
-            text = await file.text();
-          }
-
-          // Use XLSX.read for CSV parsing - handles quotes, commas, semicolons, tabs, newlines
-          const wb = XLSX.read(text, { type: 'string', cellDates: true });
-          const ws = wb.Sheets[wb.SheetNames[0]];
-          if (ws) {
-            const rows = XLSX.utils.sheet_to_json<any[]>(ws, { header: 1, defval: '' });
-
-            // Locate header row within first 5 rows
-            let headerIdx = -1;
-            let detected = {
-              idCol: -1,
-              nameCol: -1,
-              dateCol: -1,
-              dateTimeCol: -1,
-              checkInCol: -1,
-              checkOutCol: -1,
-              timeCol: -1,
-              deptCol: -1,
-            };
-
-            for (let r = 0; r < Math.min(5, rows.length); r++) {
-              const testRow = rows[r];
-              if (!Array.isArray(testRow)) continue;
-              const det = detectHeaderIndices(testRow);
-              if (
-                det.idCol !== -1 ||
-                det.dateTimeCol !== -1 ||
-                det.checkInCol !== -1 ||
-                det.timeCol !== -1
-              ) {
-                headerIdx = r;
-                detected = det;
-                break;
-              }
-            }
-
-            const startRow = headerIdx !== -1 ? headerIdx + 1 : 0;
-
-            for (let r = startRow; r < rows.length; r++) {
-              const row = rows[r];
-              if (!Array.isArray(row) || row.every((c) => c === '' || c == null)) continue;
-
-              if (headerIdx !== -1) {
-                const rawId =
-                  detected.idCol !== -1
-                    ? String(row[detected.idCol] ?? '')
-                        .trim()
-                        .replace(/[\uFFFD\?]/g, '')
-                    : '';
-                const extractedName =
-                  detected.nameCol !== -1 ? String(row[detected.nameCol] ?? '').trim() : undefined;
-                const department =
-                  detected.deptCol !== -1 ? String(row[detected.deptCol] ?? '').trim() : undefined;
-
-                let dateStr = '';
-                if (detected.dateCol !== -1) dateStr = parseDateVal(row[detected.dateCol]);
-                if (!dateStr && detected.dateTimeCol !== -1)
-                  dateStr = parseDateVal(row[detected.dateTimeCol]);
-                if (!dateStr) dateStr = selectedDate || getTodayDateString();
-
-                if (detected.checkInCol !== -1 || detected.checkOutCol !== -1) {
-                  const checkIn =
-                    detected.checkInCol !== -1 ? parseTimeVal(row[detected.checkInCol]) : '';
-                  const checkOut =
-                    detected.checkOutCol !== -1 ? parseTimeVal(row[detected.checkOutCol]) : '';
-
-                  if (rawId && (checkIn || checkOut)) {
-                    totalLogsParsed += (checkIn ? 1 : 0) + (checkOut ? 1 : 0);
-                    directDailyRecords.push({
-                      rawId,
-                      extractedName: extractedName || undefined,
-                      department: department || undefined,
-                      date: dateStr,
-                      checkIn: checkIn || '-',
-                      checkOut: checkOut || '-',
-                      notes: `تم الاستيراد من ملف CSV (${file.name})`,
-                    });
-                    continue;
-                  }
-                }
-
-                let punchTime = '';
-                if (detected.dateTimeCol !== -1) {
-                  punchTime = parseTimeVal(row[detected.dateTimeCol]);
-                } else if (detected.timeCol !== -1) {
-                  punchTime = parseTimeVal(row[detected.timeCol]);
-                }
-
-                if (rawId && punchTime) {
-                  totalLogsParsed++;
-                  if (!userPunchesMap.has(rawId)) {
-                    userPunchesMap.set(rawId, { punches: [], rawId, extractedName, department });
-                  }
-                  const rec = userPunchesMap.get(rawId)!;
-                  if (extractedName && !rec.extractedName) rec.extractedName = extractedName;
-                  if (department && !rec.department) rec.department = department;
-
-                  const punchDt = new Date(`${dateStr}T${punchTime}:00`);
-                  if (!isNaN(punchDt.getTime())) {
-                    rec.punches.push({ dt: punchDt, dateStr, timeStr: punchTime });
-                  }
-                  continue;
-                }
-              }
-
-              // Fallback without headers
-              const autoParsed = autoParseRowCells(row);
-              if (autoParsed.id && (autoParsed.times.length > 0 || autoParsed.dateStr)) {
-                const dateStr = autoParsed.dateStr || selectedDate || getTodayDateString();
-                if (autoParsed.times.length >= 2) {
-                  totalLogsParsed += 2;
-                  directDailyRecords.push({
-                    rawId: autoParsed.id,
-                    extractedName: autoParsed.name || undefined,
-                    department: autoParsed.dept || undefined,
-                    date: dateStr,
-                    checkIn: autoParsed.times[0],
-                    checkOut: autoParsed.times[1],
-                    notes: `تم الاستيراد من ملف (${file.name})`,
-                  });
-                } else if (autoParsed.times.length === 1) {
-                  totalLogsParsed++;
-                  if (!userPunchesMap.has(autoParsed.id)) {
-                    userPunchesMap.set(autoParsed.id, {
-                      punches: [],
-                      rawId: autoParsed.id,
-                      extractedName: autoParsed.name,
-                      department: autoParsed.dept,
-                    });
-                  }
-                  const rec = userPunchesMap.get(autoParsed.id)!;
-                  const punchDt = new Date(`${dateStr}T${autoParsed.times[0]}:00`);
-                  if (!isNaN(punchDt.getTime())) {
-                    rec.punches.push({ dt: punchDt, dateStr, timeStr: autoParsed.times[0] });
-                  }
-                }
-              }
-            }
+          const sheets = await readSpreadsheetSheets(file, 'csv');
+          for (const sheet of sheets) {
+            processTabularSheet(sheet.rawRows, sheet.formattedRows, file.name, 'ملف CSV');
           }
         } catch (err) {
           console.error('Error reading CSV file:', err);
@@ -1240,34 +1664,14 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         } else {
           fileFormatsSet.add('جهاز البصمة (.dat)');
         }
+        const filePunchHint = getFilePunchHint(file.name);
         try {
-          let text = '';
-          try {
-            const buffer = await file.arrayBuffer();
-            try {
-              const winDecoder = new TextDecoder('windows-1256');
-              const winText = winDecoder.decode(buffer);
-              if (/[\u0600-\u06FF]/.test(winText) && !winText.includes('\uFFFD')) {
-                text = winText;
-              } else {
-                text = new TextDecoder('utf-8').decode(buffer);
-              }
-            } catch {
-              text = new TextDecoder('utf-8').decode(buffer);
-            }
-
-            if (text.includes('\uFFFD')) {
-              try {
-                text = new TextDecoder('windows-1256').decode(buffer);
-              } catch {}
-            }
-          } catch {
-            text = await file.text();
-          }
-
+          const buffer = await file.arrayBuffer();
+          const text = decodeSpreadsheetTextBuffer(buffer);
           const lines = text.split(/\r?\n/);
+
           for (const line of lines) {
-            const cleanLine = line.replace(/[\t,;]/g, ' ').trim();
+            const cleanLine = toAsciiDigits(line).replace(/[\t,;]/g, ' ').trim();
             if (!cleanLine) continue;
 
             // Skip header lines if present in ABT or DAT
@@ -1291,33 +1695,26 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
             let foundDate = '';
             const foundTimes: string[] = [];
             const textTokens: string[] = [];
+            let lineStateHint: 'in' | 'out' | undefined;
 
             for (let i = 0; i < parts.length; i++) {
               const p = parts[i];
-              if (
-                !foundDate &&
-                (/\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(p) || /\d{1,2}[-/]\d{1,2}[-/]\d{4}/.test(p))
-              ) {
-                const dClean = p.replace(/\//g, '-');
-                const dParts = dClean.split('-');
-                if (dParts[0].length === 4) {
-                  foundDate = `${dParts[0]}-${dParts[1].padStart(2, '0')}-${dParts[2].padStart(2, '0')}`;
-                } else if (dParts[2].length === 4) {
-                  foundDate = `${dParts[2]}-${dParts[1].padStart(2, '0')}-${dParts[0].padStart(2, '0')}`;
-                } else {
-                  foundDate = dClean;
+              if (!foundDate) {
+                const parsedD = parseDateVal(p, 'dmy');
+                if (parsedD) {
+                  foundDate = parsedD;
+                  continue;
                 }
-              } else if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(p)) {
+              }
+              if (/^\d{1,2}:\d{2}(:\d{2})?$/.test(p)) {
                 const tParts = p.split(':');
                 foundTimes.push(`${tParts[0].padStart(2, '0')}:${tParts[1].padStart(2, '0')}`);
               } else if (i > 0 && isNaN(Number(p)) && p.length > 1) {
                 const cleanP = p.replace(/[\uFFFD\?]/g, '').trim();
-                if (
-                  cleanP &&
-                  !['c/in', 'c/out', 'in', 'out', 'checkin', 'checkout'].includes(
-                    cleanP.toLowerCase()
-                  )
-                ) {
+                const sHint = parseStateHint(cleanP);
+                if (sHint) {
+                  lineStateHint = sHint;
+                } else if (cleanP) {
                   textTokens.push(cleanP);
                 }
               }
@@ -1349,7 +1746,12 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
               totalLogsParsed++;
               const punchDt = new Date(`${foundDate}T${tStr}:00`);
               if (!isNaN(punchDt.getTime())) {
-                rec.punches.push({ dt: punchDt, dateStr: foundDate, timeStr: tStr });
+                rec.punches.push({
+                  dt: punchDt,
+                  dateStr: foundDate,
+                  timeStr: tStr,
+                  punchType: lineStateHint || filePunchHint,
+                });
               }
             }
           }
@@ -1506,7 +1908,61 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       return newEmpObj;
     };
 
-    const finalRecordsList: AttendanceRecord[] = [];
+    // Helper: Merge two AttendanceRecords for the same employee & date without overwriting valid times with '-'
+    const mergeAttendancePair = (
+      existing: AttendanceRecord,
+      incoming: AttendanceRecord
+    ): AttendanceRecord => {
+      const hasExistingIn = existing.checkIn && existing.checkIn !== '-';
+      const hasExistingOut = existing.checkOut && existing.checkOut !== '-';
+      const hasIncomingIn = incoming.checkIn && incoming.checkIn !== '-';
+      const hasIncomingOut = incoming.checkOut && incoming.checkOut !== '-';
+
+      let mergedIn = hasIncomingIn ? incoming.checkIn : hasExistingIn ? existing.checkIn : '-';
+      let mergedOut = hasIncomingOut ? incoming.checkOut : hasExistingOut ? existing.checkOut : '-';
+
+      // If existing has checkIn only and incoming only provided a single punch in checkIn (no checkOut), pair them chronologically
+      if (
+        hasExistingIn &&
+        !hasExistingOut &&
+        hasIncomingIn &&
+        !hasIncomingOut &&
+        existing.checkIn !== incoming.checkIn
+      ) {
+        const [eH, eM] = existing.checkIn.split(':').map(Number);
+        const [iH, iM] = incoming.checkIn.split(':').map(Number);
+        const eMins = eH * 60 + eM;
+        const iMins = iH * 60 + iM;
+        if (Math.abs(iMins - eMins) >= 20) {
+          mergedIn = iMins < eMins ? incoming.checkIn : existing.checkIn;
+          mergedOut = iMins < eMins ? existing.checkIn : incoming.checkIn;
+        }
+      }
+
+      // If both existing and incoming have checkIn/checkOut, keep earliest checkIn and latest checkOut if from same import batch
+      if (hasExistingIn && hasIncomingIn && existing.checkIn !== incoming.checkIn && hasIncomingOut) {
+        const [eH, eM] = existing.checkIn.split(':').map(Number);
+        const [iH, iM] = incoming.checkIn.split(':').map(Number);
+        mergedIn = eH * 60 + eM <= iH * 60 + iM ? existing.checkIn : incoming.checkIn;
+      }
+      if (hasExistingOut && hasIncomingOut && existing.checkOut !== incoming.checkOut) {
+        const [eH, eM] = existing.checkOut.split(':').map(Number);
+        const [iH, iM] = incoming.checkOut.split(':').map(Number);
+        mergedOut = eH * 60 + eM >= iH * 60 + iM ? existing.checkOut : incoming.checkOut;
+      }
+
+      return fixAttendanceRecord(
+        {
+          ...existing,
+          ...incoming,
+          checkIn: mergedIn,
+          checkOut: mergedOut,
+        },
+        shifts
+      );
+    };
+
+    const batchRecordsMap = new Map<string, AttendanceRecord>();
 
     // --- STEP 1: Process Direct Daily Records (from Excel/CSV with CheckIn & CheckOut) ---
     directDailyRecords.forEach((dRec) => {
@@ -1543,20 +1999,15 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       };
 
       const updatedRecord = fixAttendanceRecord(baseRecord, shifts);
-      finalRecordsList.push(updatedRecord);
-
-      matchedCount++;
-      updatedDatesSet.add(dStr);
-      recordsSummaryList.push({
-        employeeName: baseRecord.employeeName,
-        date: baseRecord.date,
-        checkIn: baseRecord.checkIn,
-        checkOut: baseRecord.checkOut,
-        status: updatedRecord.status === 'late' ? 'متأخر' : 'حاضر (مكتمل)',
-      });
+      const key = `${emp.id}___${dStr}`;
+      const prevInBatch = batchRecordsMap.get(key);
+      batchRecordsMap.set(
+        key,
+        prevInBatch ? mergeAttendancePair(prevInBatch, updatedRecord) : updatedRecord
+      );
     });
 
-    // --- STEP 2: Process Punches Map (from DAT, TXT, or Punch-Log CSV/XLS) ---
+    // --- STEP 2: Process Punches Map (from DAT, ABT, TXT, or Punch-Log CSV/XLS) ---
     userPunchesMap.forEach(({ punches, rawId, extractedName, department }) => {
       const emp = resolveEmployee(rawId, extractedName, department);
       if (punches.length === 0) return;
@@ -1565,21 +2016,29 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       punches.sort((a, b) => a.dt.getTime() - b.dt.getTime());
 
       // Debounce: ignore rapid consecutive punches for the same employee within 3 minutes
-      const debouncedPunches: { dt: Date; dateStr: string; timeStr: string }[] = [];
+      const debouncedPunches: {
+        dt: Date;
+        dateStr: string;
+        timeStr: string;
+        punchType?: 'in' | 'out';
+      }[] = [];
       for (const p of punches) {
         if (debouncedPunches.length === 0) {
           debouncedPunches.push(p);
         } else {
           const last = debouncedPunches[debouncedPunches.length - 1];
           const diffMinutes = (p.dt.getTime() - last.dt.getTime()) / (1000 * 60);
-          if (diffMinutes >= 3) {
+          if (diffMinutes >= 3 || (p.punchType && last.punchType && p.punchType !== last.punchType)) {
             debouncedPunches.push(p);
           }
         }
       }
 
       // Group punches by calendar date
-      const dateMap = new Map<string, { dt: Date; dateStr: string; timeStr: string }[]>();
+      const dateMap = new Map<
+        string,
+        { dt: Date; dateStr: string; timeStr: string; punchType?: 'in' | 'out' }[]
+      >();
       for (const p of debouncedPunches) {
         if (!dateMap.has(p.dateStr)) {
           dateMap.set(p.dateStr, []);
@@ -1602,7 +2061,10 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
           const checkIn = firstPunch.timeStr;
           let checkOut = '-';
 
-          if (diffHours >= 0.33) {
+          if (
+            diffHours >= 0.33 ||
+            (firstPunch.punchType === 'in' && lastPunch.punchType === 'out')
+          ) {
             checkOut = lastPunch.timeStr;
           }
 
@@ -1641,7 +2103,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
 
           if (singleHour < 11 && generatedRecords.length > 0) {
             const prevRec = generatedRecords[generatedRecords.length - 1];
-            if (prevRec.checkOut === '-' && prevRec.checkIn) {
+            if (prevRec.checkOut === '-' && prevRec.checkIn && prevRec.checkIn !== '-') {
               const prevInHour = parseInt(prevRec.checkIn.split(':')[0], 10);
               if (prevInHour >= 18 || prevInHour <= 2) {
                 prevRec.checkOut = singlePunch.timeStr;
@@ -1665,14 +2127,15 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
               }
             }
 
+            const isExplicitOut = singlePunch.punchType === 'out';
             generatedRecords.push({
               id: `att-dat-${emp.id}-${dStr}`,
               employeeId: emp.id,
               employeeName: emp.name,
               department: department || emp.department || 'عام',
               date: dStr,
-              checkIn: singlePunch.timeStr,
-              checkOut: '-',
+              checkIn: isExplicitOut ? '-' : singlePunch.timeStr,
+              checkOut: isExplicitOut ? singlePunch.timeStr : '-',
               delayMinutes: 0,
               earlyLeaveMinutes: 0,
               status: 'present',
@@ -1685,22 +2148,30 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
 
       generatedRecords.forEach((baseRecord) => {
         const updatedRecord = fixAttendanceRecord(baseRecord, shifts);
-        finalRecordsList.push(updatedRecord);
+        const key = `${emp.id}___${baseRecord.date}`;
+        const prevInBatch = batchRecordsMap.get(key);
+        batchRecordsMap.set(
+          key,
+          prevInBatch ? mergeAttendancePair(prevInBatch, updatedRecord) : updatedRecord
+        );
+      });
+    });
 
-        matchedCount++;
-        updatedDatesSet.add(baseRecord.date);
-        recordsSummaryList.push({
-          employeeName: baseRecord.employeeName,
-          date: baseRecord.date,
-          checkIn: baseRecord.checkIn,
-          checkOut: baseRecord.checkOut,
-          status: updatedRecord.status === 'late' ? 'متأخر' : 'حاضر (مكتمل)',
-        });
+    const finalRecordsList = Array.from(batchRecordsMap.values());
+    finalRecordsList.forEach((rec) => {
+      matchedCount++;
+      updatedDatesSet.add(rec.date);
+      recordsSummaryList.push({
+        employeeName: rec.employeeName,
+        date: rec.date,
+        checkIn: rec.checkIn,
+        checkOut: rec.checkOut,
+        status: rec.status === 'late' ? 'متأخر' : 'حاضر (مكتمل)',
       });
     });
 
     // --- STEP 3: Apply All Records to App State & LocalStorage ---
-    // Merge finalRecordsList into existing attendance records
+    // Merge finalRecordsList into existing attendance records without losing valid checkIn/checkOut
     const attendanceMap = new Map<string, AttendanceRecord>();
     (attendance || []).forEach((r) => {
       const key = `${r.employeeId || r.employeeName}___${r.date}`;
@@ -1711,7 +2182,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       const key = `${r.employeeId || r.employeeName}___${r.date}`;
       const existing = attendanceMap.get(key);
       if (existing) {
-        attendanceMap.set(key, { ...existing, ...r });
+        attendanceMap.set(key, mergeAttendancePair(existing, r));
       } else {
         attendanceMap.set(key, r);
       }
