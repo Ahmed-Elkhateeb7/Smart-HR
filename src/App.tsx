@@ -16,6 +16,7 @@ import { DocumentsView } from './components/DocumentsView';
 import { TrainingView } from './components/TrainingView';
 import { LoginView } from './components/LoginView';
 import { MobileAttendanceView } from './components/mobile/MobileAttendanceView';
+import { CvAnalyzerView } from './components/CvAnalyzerView';
 
 import {
   initialEmployees,
@@ -1112,6 +1113,8 @@ export default function App() {
           {(activeTab === 'ai-assistant' || (activeTab as string) === 'ai_assistant') && (
             <AiAssistantView />
           )}
+
+          {activeTab === 'cv-analyzer' && <CvAnalyzerView />}
 
           {activeTab === 'reports' && (
             <ReportsView

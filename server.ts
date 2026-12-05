@@ -2,13 +2,14 @@ import express from 'express';
 import path from 'path';
 import net from 'net';
 import ZKLib from 'node-zklib';
-import { GoogleGenAI, ThinkingLevel } from '@google/genai';
+import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
+import mammoth from 'mammoth';
 import { createServer as createViteServer } from 'vite';
 
 const app = express();
 const PORT = 3000;
 
-app.use(express.json({ limit: '10mb' }));
+app.use(express.json({ limit: '50mb' }));
 
 // Lazy initializer for Gemini client
 let aiInstance: GoogleGenAI | null = null;
@@ -91,9 +92,9 @@ app.post('/api/ai/job-description', async (req, res) => {
   "suggestedSalaryRange": "نطاق الراتب بالجنيه المصري EGP (مثال: 18,000 - 30,000 جنيه مصري)"
 }`;
 
-    // Fast generation using gemini-3.6-flash with low thinking level & timeout
+    // Fast generation using gemini-4-hydrogen with low thinking level & timeout
     const fetchAiPromise = ai.models.generateContent({
-      model: 'gemini-3.6-flash',
+      model: 'gemini-4-hydrogen',
       contents: prompt,
       config: {
         responseMimeType: 'application/json',
@@ -139,7 +140,7 @@ app.post('/api/ai/chat', async (req, res) => {
 حافظ على الإجابات منظمة باستخدام النقاط والرموز التعبيرية الخفيفة المناسبة.`;
 
     const chat = ai.chats.create({
-      model: 'gemini-3.6-flash',
+      model: 'gemini-4-hydrogen',
       config: {
         systemInstruction,
       },
@@ -207,7 +208,7 @@ app.post('/api/ai/audit-payroll', async (req, res) => {
 }`;
 
     const response = await ai.models.generateContent({
-      model: 'gemini-3.6-flash',
+      model: 'gemini-4-hydrogen',
       contents: prompt,
       config: {
         responseMimeType: 'application/json'
@@ -218,6 +219,241 @@ app.post('/api/ai/audit-payroll', async (req, res) => {
     return res.json({ success: true, ...parsed });
   } catch (error: any) {
     return res.status(500).json({ success: false, error: error.message });
+  }
+});
+
+// AI Endpoint 4: Senior Technical Recruiter & ATS CV Analyzer (PDF / DOCX / TXT)
+interface UploadedCvPayload {
+  candidateId?: string;
+  fileName: string;
+  mimeType?: string;
+  base64Data: string;
+}
+
+app.post('/api/ai/analyze-cvs', async (req, res) => {
+  try {
+    const {
+      jobTitle = '',
+      department = '',
+      experienceYears = '',
+      jobDescription = '',
+      requirements = [],
+      files = [],
+    } = req.body || {};
+
+    if (!Array.isArray(files) || files.length === 0) {
+      return res.status(400).json({
+        error: 'يرجى رفع ملف سيرة ذاتية واحد على الأقل (PDF أو DOCX أو TXT) قبل بدء الفرز.',
+      });
+    }
+
+    const reqList = Array.isArray(requirements)
+      ? requirements.map((r: unknown) => String(r).trim()).filter(Boolean)
+      : [];
+
+    if (!String(jobTitle).trim() && !String(jobDescription).trim() && reqList.length === 0) {
+      return res.status(400).json({
+        error: 'يرجى إدخال المسمى الوظيفي أو الوصف الوظيفي أو المتطلبات الأساسية للمقارنة.',
+      });
+    }
+
+    const ai = getGemini();
+    if (!ai) {
+      return res.status(503).json({
+        error:
+          'مفتاح GEMINI_API_KEY غير مُعرّف على الخادم. يرجى إضافته في إعدادات البيئة (Settings > Secrets) لتشغيل محرك فرز السير الذاتية.',
+      });
+    }
+
+    const jobDescriptionText = [
+      `المسمى الوظيفي: ${String(jobTitle).trim() || 'غير محدد'}`,
+      department ? `القسم / الإدارة: ${String(department).trim()}` : null,
+      experienceYears ? `سنوات الخبرة المطلوبة: ${String(experienceYears).trim()}` : null,
+      jobDescription
+        ? `الوصف الوظيفي والمهام والمسؤوليات:\n${String(jobDescription).trim()}`
+        : null,
+      reqList.length > 0
+        ? `المتطلبات والمهارات الأساسية:\n${reqList.map((r, i) => `${i + 1}. ${r}`).join('\n')}`
+        : null,
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
+    const promptHeader = `أنت مسؤول توظيف أول (Senior Technical Recruiter) وخبير في أنظمة تتبع المتقدمين (ATS). مهمتك هي إجراء تحليل دقيق للسير الذاتية المرفوعة، ومقارنتها بالوصف الوظيفي، ثم اختيار وتحديد أفضل 10 مرشحين بناءً على تقييم موضوعي وشامل.
+
+1. البيانات المدخلة:
+الوصف الوظيفي ومتطلبات العمل:
+${jobDescriptionText}
+
+بيانات السير الذاتية للمتقدمين مرفقة أدناه بالترتيب (مع معرف الملف candidate_id لكل مرشح):
+
+2. معايير التقييم والفرز:
+- مطابقة المهارات (Skills Match): تقييم مدى توافق المهارات التقنية والمهارات الشخصية المذكورة في السيرة الذاتية مع متطلبات الوظيفة.
+- الخبرة العملية (Work Experience): قياس عدد سنوات الخبرة، ومدى ملاءمة المسميات الوظيفية والمسؤوليات السابقة لطبيعة العمل المطلوب.
+- المؤهل العلمي والشهادات (Education & Certifications): التحقق من ملاءمة التخصص الأكاديمي والشهادات الاحترافية والتدريبية.
+- حساب نسبة التوافق (Match Score): إعطاء كل مرشح نسبة مئوية من 0 إلى 100 تعكس دقة ملاءمته للوظيفة بموضوعية وصرامة.
+- التصنيف والترتيب: ترتيب المرشحين تنازلياً من الأعلى كفاءة إلى الأقل، واختيار أعلى 10 مرشحين فقط (إذا كان إجمالي المتقدمين أقل من 10، قم بترتيب كافة المتقدمين المتاحين).
+
+3. تعليمات صارمة للمخرجات:
+- التزم التزاماً تاماً بهيكل JSON المحدد في responseSchema.
+- ضع total_analyzed مساوياً للعدد الفعلي للسير الذاتية المرسلة (${files.length}).
+- تأكد أن candidate_id يطابق اسم/معرف الملف المرفق لكل مرشح.
+- استخرج full_name و email و phone بدقة من السيرة الذاتية، وإذا لم يتوفر البريد أو الهاتف اكتب "غير متوفر".
+- اكتب key_strengths و gaps_or_weaknesses و ai_summary (ملخص تنفيذي موجز في سطرين يوضح سبب ترشيح هذا الشخص للمقابلة) باللغة العربية المهنية الدقيقة.`;
+
+    const contentsParts: Array<
+      | { text: string }
+      | { inlineData: { mimeType: string; data: string } }
+    > = [{ text: promptHeader }];
+
+    const uploadedFiles: UploadedCvPayload[] = files.slice(0, 50);
+
+    for (let idx = 0; idx < uploadedFiles.length; idx++) {
+      const f = uploadedFiles[idx];
+      const fileName = String(f.fileName || `cv_${idx + 1}`).trim();
+      const candidateId = String(f.candidateId || fileName).trim();
+      const lowerName = fileName.toLowerCase();
+      const rawBase64 = String(f.base64Data || '').replace(/^data:[^;]+;base64,/, '');
+
+      if (!rawBase64) {
+        contentsParts.push({
+          text: `\n--- المرشح #${idx + 1} | candidate_id: "${candidateId}" | اسم الملف: "${fileName}" ---\n[تنبيه: الملف فارغ أو تعذر قراءته]`,
+        });
+        continue;
+      }
+
+      if (lowerName.endsWith('.pdf') || f.mimeType === 'application/pdf') {
+        contentsParts.push({
+          text: `\n--- المرشح #${idx + 1} | candidate_id: "${candidateId}" | اسم الملف: "${fileName}" (ملف PDF مرفق تالياً) ---`,
+        });
+        contentsParts.push({
+          inlineData: {
+            mimeType: 'application/pdf',
+            data: rawBase64,
+          },
+        });
+      } else if (
+        lowerName.endsWith('.docx') ||
+        f.mimeType === 'application/vnd.openxmlformats-officedocument.wordprocessingml.document'
+      ) {
+        try {
+          const buffer = Buffer.from(rawBase64, 'base64');
+          const extracted = await mammoth.extractRawText({ buffer });
+          const textBody = (extracted.value || '').trim();
+          contentsParts.push({
+            text: `\n--- المرشح #${idx + 1} | candidate_id: "${candidateId}" | اسم الملف: "${fileName}" ---\n${
+              textBody || '[لم يتم العثور على نص قابل للاستخراج داخل ملف DOCX]'
+            }`,
+          });
+        } catch {
+          contentsParts.push({
+            text: `\n--- المرشح #${idx + 1} | candidate_id: "${candidateId}" | اسم الملف: "${fileName}" ---\n[تعذر فك ترميز ملف DOCX]`,
+          });
+        }
+      } else {
+        const decodedText = Buffer.from(rawBase64, 'base64').toString('utf-8').trim();
+        contentsParts.push({
+          text: `\n--- المرشح #${idx + 1} | candidate_id: "${candidateId}" | اسم الملف: "${fileName}" ---\n${
+            decodedText || '[ملف نصي فارغ]'
+          }`,
+        });
+      }
+    }
+
+    const response = await ai.models.generateContent({
+      model: 'gemini-4-hydrogen',
+      contents: contentsParts,
+      config: {
+        responseMimeType: 'application/json',
+        thinkingConfig: { thinkingLevel: ThinkingLevel.MEDIUM },
+        responseSchema: {
+          type: Type.OBJECT,
+          properties: {
+            total_analyzed: { type: Type.INTEGER },
+            top_candidates: {
+              type: Type.ARRAY,
+              items: {
+                type: Type.OBJECT,
+                properties: {
+                  rank: { type: Type.INTEGER },
+                  candidate_id: { type: Type.STRING },
+                  full_name: { type: Type.STRING },
+                  email: { type: Type.STRING },
+                  phone: { type: Type.STRING },
+                  match_percentage: { type: Type.INTEGER },
+                  key_strengths: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                  gaps_or_weaknesses: {
+                    type: Type.ARRAY,
+                    items: { type: Type.STRING },
+                  },
+                  ai_summary: { type: Type.STRING },
+                },
+                required: [
+                  'rank',
+                  'candidate_id',
+                  'full_name',
+                  'email',
+                  'phone',
+                  'match_percentage',
+                  'key_strengths',
+                  'gaps_or_weaknesses',
+                  'ai_summary',
+                ],
+              },
+            },
+          },
+          required: ['total_analyzed', 'top_candidates'],
+        },
+      },
+    });
+
+    const rawText = response.text || '';
+    if (!rawText) {
+      return res.status(502).json({
+        error: 'لم يُرجع نموذج الذكاء الاصطناعي استجابة صالحة. يرجى المحاولة مرة أخرى.',
+      });
+    }
+
+    const parsed = JSON.parse(rawText);
+    const rawCandidates = Array.isArray(parsed?.top_candidates) ? parsed.top_candidates : [];
+
+    const normalizedCandidates = rawCandidates
+      .map((c: any) => ({
+        rank: Number(c?.rank) || 0,
+        candidate_id: String(c?.candidate_id || 'غير محدد'),
+        full_name: String(c?.full_name || 'مرشح غير مسمى'),
+        email: String(c?.email || 'غير متوفر'),
+        phone: String(c?.phone || 'غير متوفر'),
+        match_percentage: Math.max(0, Math.min(100, Math.round(Number(c?.match_percentage) || 0))),
+        key_strengths: Array.isArray(c?.key_strengths)
+          ? c.key_strengths.map((s: any) => String(s)).filter(Boolean)
+          : [],
+        gaps_or_weaknesses: Array.isArray(c?.gaps_or_weaknesses)
+          ? c.gaps_or_weaknesses.map((g: any) => String(g)).filter(Boolean)
+          : [],
+        ai_summary: String(c?.ai_summary || ''),
+      }))
+      .sort((a: any, b: any) => b.match_percentage - a.match_percentage)
+      .slice(0, 10)
+      .map((c: any, idx: number) => ({
+        ...c,
+        rank: idx + 1,
+      }));
+
+    return res.json({
+      total_analyzed: uploadedFiles.length,
+      top_candidates: normalizedCandidates,
+    });
+  } catch (error: any) {
+    console.error('Error in /api/ai/analyze-cvs:', error);
+    return res.status(500).json({
+      error: error?.message
+        ? `تعذر تحليل السير الذاتية: ${error.message}`
+        : 'حدث خطأ أثناء تحليل السير الذاتية بالذكاء الاصطناعي.',
+    });
   }
 });
 

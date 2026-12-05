@@ -19,7 +19,8 @@ import {
   FileCheck,
   LogOut,
   GraduationCap,
-  Smartphone
+  Smartphone,
+  FileSearch
 } from 'lucide-react';
 import { TabType } from '../types';
 
@@ -113,6 +114,12 @@ export const Sidebar: React.FC<SidebarProps> = ({
       id: 'ai-assistant' as TabType,
       label: 'المساعد الذكي والوظائف',
       icon: Sparkles,
+      highlight: true,
+    },
+    {
+      id: 'cv-analyzer' as TabType,
+      label: 'تحليل السير الذاتية ATS',
+      icon: FileSearch,
       highlight: true,
     },
     {

@@ -11,7 +11,8 @@ export type TabType =
   | 'database'
   | 'documents'
   | 'employee_effects'
-  | 'mobile-attendance';
+  | 'mobile-attendance'
+  | 'cv-analyzer';
 
 export type EmployeeStatus = 'active' | 'on_leave' | 'suspended' | 'resigned';
 
@@ -414,4 +415,22 @@ export interface BiometricSyncSettings {
   debounceMinutes?: number;
   lastGlobalSync?: string;
 }
+
+export interface CvTopCandidate {
+  rank: number;
+  candidate_id: string;
+  full_name: string;
+  email: string;
+  phone: string;
+  match_percentage: number;
+  key_strengths: string[];
+  gaps_or_weaknesses: string[];
+  ai_summary: string;
+}
+
+export interface CvAnalysisResult {
+  total_analyzed: number;
+  top_candidates: CvTopCandidate[];
+}
+
 
