@@ -448,14 +448,19 @@ export default function App() {
     shiftList: Shift[],
     empList: Employee[],
     targetMonth?: string,
-    forceResetManual: boolean = false
+    forceResetManual: boolean = false,
+    settingsOverride?: CompanySettings
   ) => {
+    const activeSettings = settingsOverride || companySettings;
     const monthsToSync = targetMonth ? [targetMonth] : getAvailableAttendanceMonths(attList);
     if (monthsToSync.length === 0) return;
 
     const monthMaps = new Map<string, ReturnType<typeof aggregateMonthlyAttendanceOvertime>>();
     monthsToSync.forEach((m) => {
-      monthMaps.set(m, aggregateMonthlyAttendanceOvertime(attList, shiftList, empList, m));
+      monthMaps.set(
+        m,
+        aggregateMonthlyAttendanceOvertime(attList, shiftList, empList, m, activeSettings)
+      );
     });
 
     setPayrollRecords((prev) =>
@@ -477,7 +482,7 @@ export default function App() {
         const dayH = summary ? summary.dayHours : 0;
         const nightH = summary ? summary.nightHours : 0;
         const friH = summary ? summary.fridayHours : 0;
-        const updated = applyOvertimeToPayrollRecord(p, dayH, nightH, friH);
+        const updated = applyOvertimeToPayrollRecord(p, dayH, nightH, friH, activeSettings);
         return forceResetManual ? { ...updated, manualOvertimeOverride: false } : updated;
       })
     );
@@ -485,10 +490,10 @@ export default function App() {
 
   useEffect(() => {
     if (attendanceRecords.length > 0 && payrollRecords.length > 0) {
-      syncPayrollWithAttendance(attendanceRecords, shifts, employees);
+      syncPayrollWithAttendance(attendanceRecords, shifts, employees, undefined, false, companySettings);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+  }, [companySettings]);
 
   // Update Attendance
   const handleUpdateAttendanceRecord = (updatedRec: AttendanceRecord) => {
@@ -615,7 +620,13 @@ export default function App() {
     const existing = payrollRecords.some((p) => p.month === month);
     if (existing) return;
 
-    const otMap = aggregateMonthlyAttendanceOvertime(attendanceRecords, shifts, employees, month);
+    const otMap = aggregateMonthlyAttendanceOvertime(
+      attendanceRecords,
+      shifts,
+      employees,
+      month,
+      companySettings
+    );
 
     const newRecords: PayrollRecord[] = employees.map((emp) => {
       const empLoan = loans.find(l => l.employeeId === emp.id && (l.status === 'active' || (l.status as string) === 'نشط'));
@@ -647,7 +658,7 @@ export default function App() {
         overtimeRateDay: 1.5,
         overtimeRateNight: 2.0,
         fridayOvertimeHours: 0,
-        fridayOvertimeRate: 2.0,
+        fridayOvertimeRate: companySettings.fridayOvertimeRate ?? 2.0,
         fridayOvertimePay: 0,
         bonus: 0,
         deductions: 0,
@@ -665,7 +676,13 @@ export default function App() {
       };
 
       return summary
-        ? applyOvertimeToPayrollRecord(baseRec, summary.dayHours, summary.nightHours, summary.fridayHours)
+        ? applyOvertimeToPayrollRecord(
+            baseRec,
+            summary.dayHours,
+            summary.nightHours,
+            summary.fridayHours,
+            companySettings
+          )
         : baseRec;
     });
 
@@ -1018,6 +1035,7 @@ export default function App() {
               onBatchUpdateAttendance={handleBatchUpdateAttendance}
               onClearAttendance={handleClearAttendance}
               onAddEmployee={handleAddEmployee}
+              onUpdateEmployee={handleUpdateEmployee}
               onAddShift={handleAddShift}
               onUpdateShift={handleUpdateShift}
               onResetShifts={handleResetShifts}
@@ -1064,6 +1082,7 @@ export default function App() {
               departments={departments}
               attendanceRecords={attendanceRecords}
               shifts={shifts}
+              companySettings={companySettings}
               searchTerm={searchTerm}
               setSearchTerm={setSearchTerm}
               onApprovePayroll={handleApprovePayroll}

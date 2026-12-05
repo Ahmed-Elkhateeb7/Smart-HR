@@ -1,4 +1,16 @@
-import { AttendanceRecord, Employee, PayrollRecord, Shift } from '../types';
+import { AttendanceRecord, CompanySettings, Employee, PayrollRecord, Shift } from '../types';
+import { initialCompanySettings } from '../data/initialData';
+import {
+  evaluateAllAttendanceRecords,
+  evaluateAttendanceRecord,
+  findShiftByKind,
+  getArabicDayName,
+  isFridayDate,
+  matchEmployeeForRecord,
+  parseTimeToMinutes,
+  parseYMDLocal,
+  resolveAttendanceSettings,
+} from './attendanceEngine';
 
 export interface AttendanceOvertimeSummary {
   canonicalKey: string;
@@ -17,6 +29,8 @@ export interface AttendanceOvertimeSummary {
   dayHours: number;
   nightHours: number;
   extraHoursDates: string[];
+  halfDaysCount: number;
+  totalDelayMinutes: number;
   matchedEmployee?: Employee;
 }
 
@@ -30,53 +44,8 @@ export interface RecordOvertimeBreakdown {
   workedHours: number;
 }
 
-const SKIP_OVERTIME_STATUSES = new Set([
-  'absent',
-  'leave',
-  'sick_leave',
-  'casual_leave',
-  'annual_leave',
-  'work_injury',
-]);
-
-export function parseYMDLocal(dateStr?: string): Date | null {
-  if (!dateStr) return null;
-  const match = String(dateStr).trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-  if (!match) return null;
-  const y = parseInt(match[1], 10);
-  const m = parseInt(match[2], 10);
-  const d = parseInt(match[3], 10);
-  if (isNaN(y) || isNaN(m) || isNaN(d)) return null;
-  const dt = new Date(y, m - 1, d);
-  if (dt.getFullYear() !== y || dt.getMonth() !== m - 1 || dt.getDate() !== d) {
-    return null;
-  }
-  return dt;
-}
-
-export function isFridayDate(dateStr?: string): boolean {
-  const dt = parseYMDLocal(dateStr);
-  return dt !== null && dt.getDay() === 5;
-}
-
-export function getArabicDayName(dateStr?: string): string {
-  const dt = parseYMDLocal(dateStr);
-  if (!dt) return '';
-  const days = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
-  return days[dt.getDay()];
-}
-
-export function parseTimeToMinutes(timeStr?: string): number | null {
-  if (!timeStr) return null;
-  const trimmed = String(timeStr).trim();
-  if (!trimmed || trimmed === '-') return null;
-  const match = trimmed.match(/^(\d{1,2}):(\d{2})(?::\d{2})?/);
-  if (!match) return null;
-  const h = parseInt(match[1], 10);
-  const m = parseInt(match[2], 10);
-  if (isNaN(h) || isNaN(m) || h < 0 || h > 23 || m < 0 || m > 59) return null;
-  return h * 60 + m;
-}
+export { parseYMDLocal, isFridayDate, getArabicDayName, parseTimeToMinutes };
+export const findMatchingEmployee = matchEmployeeForRecord;
 
 function stripEmpPrefix(val?: string): string {
   return String(val || '')
@@ -85,117 +54,14 @@ function stripEmpPrefix(val?: string): string {
     .replace(/^(emp-dat-|emp-xls-|emp-bio-|emp-|DAT-)/i, '');
 }
 
-export function findMatchingEmployee(
-  employeeId?: string,
-  employeeName?: string,
-  employees: Employee[] = []
-): Employee | undefined {
-  if (!employees || employees.length === 0) return undefined;
-
-  const cleanId = (employeeId || '').replace(/[\uFFFD\?]/g, '').trim();
-  const strippedId = stripEmpPrefix(cleanId);
-  const strippedNoZero = strippedId.replace(/^0+/, '');
-  const rawNum = parseInt(strippedId.replace(/\D/g, ''), 10);
-
-  if (cleanId) {
-    const byIdOrCode = employees.find((e) => {
-      if (!e) return false;
-      const eId = (e.id || '').replace(/[\uFFFD\?]/g, '').trim();
-      const eCode = (e.employeeCode || '').replace(/[\uFFFD\?]/g, '').trim();
-      const eIqama = (e.iqamaOrIdNumber || '').replace(/[\uFFFD\?]/g, '').trim();
-
-      if (
-        eId === cleanId ||
-        eCode === cleanId ||
-        eIqama === cleanId ||
-        (strippedId && (eCode === strippedId || eId === strippedId || eIqama === strippedId))
-      ) {
-        return true;
-      }
-
-      const eCodeNoZero = stripEmpPrefix(eCode).replace(/^0+/, '');
-      if (strippedNoZero && eCodeNoZero && strippedNoZero === eCodeNoZero) {
-        return true;
-      }
-
-      const eCodeNum = parseInt(eCode.replace(/\D/g, ''), 10);
-      const eIdNum = parseInt(eId.replace(/\D/g, ''), 10);
-      if (
-        !isNaN(rawNum) &&
-        rawNum > 0 &&
-        ((!isNaN(eCodeNum) && rawNum === eCodeNum) || (!isNaN(eIdNum) && rawNum === eIdNum))
-      ) {
-        return true;
-      }
-
-      return false;
-    });
-
-    if (byIdOrCode) return byIdOrCode;
-  }
-
-  const cleanName = (employeeName || '').replace(/[\uFFFD\?]/g, '').trim();
-  if (cleanName.length >= 2 && !cleanName.startsWith('موظف بصمة رقم')) {
-    return employees.find((e) => (e.name || '').trim() === cleanName);
-  }
-
-  return undefined;
-}
-
-function circularMinuteDistance(m1: number, m2: number): number {
-  const diff = Math.abs(m1 - m2);
-  return Math.min(diff, 1440 - diff);
-}
-
 export function findMatchingShiftForRecord(
   rec: AttendanceRecord,
   shifts: Shift[] = [],
   isFriday: boolean
 ): Shift | undefined {
-  if (!shifts || shifts.length === 0) return undefined;
-
-  const dayName = getArabicDayName(rec.date);
-  let candidateShifts = shifts.filter((s) => {
-    if (!s.activeDays || s.activeDays.length === 0) return !isFriday;
-    if (dayName) return s.activeDays.includes(dayName);
-    return isFriday ? s.activeDays.includes('الجمعة') : s.activeDays.some((d) => d !== 'الجمعة');
-  });
-
-  if (candidateShifts.length === 0) {
-    candidateShifts = isFriday
-      ? shifts.filter((s) => s.activeDays?.includes('الجمعة'))
-      : shifts.filter((s) => !s.activeDays || s.activeDays.some((d) => d !== 'الجمعة'));
-  }
-
-  if (candidateShifts.length === 0) {
-    candidateShifts = shifts;
-  }
-
-  if (rec.shiftName) {
-    const exactMatch = candidateShifts.find(
-      (s) => s.name === rec.shiftName || s.id === rec.shiftName
-    );
-    if (exactMatch) return exactMatch;
-  }
-
-  const checkInMins = parseTimeToMinutes(rec.checkIn);
-  if (checkInMins !== null) {
-    let best = candidateShifts[0];
-    let minDist = Infinity;
-    for (const s of candidateShifts) {
-      const startMins = parseTimeToMinutes(s.startTime);
-      if (startMins !== null) {
-        const dist = circularMinuteDistance(checkInMins, startMins);
-        if (dist < minDist) {
-          minDist = dist;
-          best = s;
-        }
-      }
-    }
-    return best;
-  }
-
-  return candidateShifts[0];
+  const evaluated = evaluateAttendanceRecord(rec, undefined, shifts, initialCompanySettings);
+  return shifts.find((s) => s.id === evaluated.shiftId || s.name === evaluated.shiftName) ||
+    findShiftByKind(shifts, isFriday ? 'friday_1' : 1);
 }
 
 export function calculateRecordOvertime(
@@ -205,127 +71,30 @@ export function calculateRecordOvertime(
     minExtraMinutes?: number;
     nightStartHour?: number;
     nightEndHour?: number;
+    companySettings?: CompanySettings;
+    employee?: Employee;
   }
 ): RecordOvertimeBreakdown {
-  const minExtraMinutes = options?.minExtraMinutes ?? 20;
-  const nightStartMins = (options?.nightStartHour ?? 20) * 60; // 20:00
-  const nightEndMins = (options?.nightEndHour ?? 6) * 60;     // 06:00
+  const settingsOverride: Partial<CompanySettings> = {
+    ...(options?.companySettings || {}),
+    ...(options?.minExtraMinutes !== undefined ? { overtimeMinMinutes: options.minExtraMinutes } : {}),
+    ...(options?.nightStartHour !== undefined ? { nightStartHour: options.nightStartHour } : {}),
+    ...(options?.nightEndHour !== undefined ? { nightEndHour: options.nightEndHour } : {}),
+  };
 
+  const evaluated = evaluateAttendanceRecord(rec, options?.employee, shifts, settingsOverride);
   const isFriday = isFridayDate(rec.date);
-
-  if (!rec || (rec.status && SKIP_OVERTIME_STATUSES.has(rec.status))) {
-    return {
-      isFriday,
-      fridayWorked: false,
-      fridayHours: 0,
-      dayHours: 0,
-      nightHours: 0,
-      incompleteCheckout: false,
-      workedHours: 0,
-    };
-  }
-
-  const inMins = parseTimeToMinutes(rec.checkIn);
-  const outMins = parseTimeToMinutes(rec.checkOut);
-
-  if (inMins === null) {
-    return {
-      isFriday,
-      fridayWorked: false,
-      fridayHours: 0,
-      dayHours: 0,
-      nightHours: 0,
-      incompleteCheckout: false,
-      workedHours: 0,
-    };
-  }
-
-  const workedMins =
-    outMins !== null
-      ? outMins >= inMins
-        ? outMins - inMins
-        : outMins + 1440 - inMins
-      : 0;
-
-  if (isFriday) {
-    if (outMins === null || workedMins <= 0) {
-      return {
-        isFriday: true,
-        fridayWorked: true,
-        fridayHours: 0,
-        dayHours: 0,
-        nightHours: 0,
-        incompleteCheckout: true,
-        workedHours: 0,
-      };
-    }
-
-    const validWorkedMins = workedMins <= 20 * 60 ? workedMins : 0;
-    const fridayHours = Math.round((validWorkedMins / 60) * 100) / 100;
-
-    return {
-      isFriday: true,
-      fridayWorked: true,
-      fridayHours,
-      dayHours: 0,
-      nightHours: 0,
-      incompleteCheckout: false,
-      workedHours: fridayHours,
-    };
-  }
-
-  // Regular day (Saturday - Thursday): calculate extra hours beyond shift workingHours
-  if (outMins === null || workedMins <= 0 || workedMins > 20 * 60) {
-    return {
-      isFriday: false,
-      fridayWorked: false,
-      fridayHours: 0,
-      dayHours: 0,
-      nightHours: 0,
-      incompleteCheckout: false,
-      workedHours: 0,
-    };
-  }
-
-  const matchedShift = findMatchingShiftForRecord(rec, shifts, false);
-  const standardHours = matchedShift?.workingHours && matchedShift.workingHours > 0 ? matchedShift.workingHours : 8;
-  const standardMins = Math.round(standardHours * 60);
-  const extraMins = workedMins - standardMins;
-
-  if (extraMins < minExtraMinutes) {
-    return {
-      isFriday: false,
-      fridayWorked: false,
-      fridayHours: 0,
-      dayHours: 0,
-      nightHours: 0,
-      incompleteCheckout: false,
-      workedHours: Math.round((workedMins / 60) * 100) / 100,
-    };
-  }
-
-  const otStart = inMins + standardMins;
-  const otEnd = inMins + workedMins;
-  let dayMins = 0;
-  let nightMins = 0;
-
-  for (let m = otStart; m < otEnd; m++) {
-    const mod = ((m % 1440) + 1440) % 1440;
-    if (mod >= nightStartMins || mod < nightEndMins) {
-      nightMins++;
-    } else {
-      dayMins++;
-    }
-  }
+  const hasValidIn = Boolean(evaluated.checkIn && evaluated.checkIn !== '-');
+  const hasValidOut = Boolean(evaluated.checkOut && evaluated.checkOut !== '-');
 
   return {
-    isFriday: false,
-    fridayWorked: false,
-    fridayHours: 0,
-    dayHours: Math.round((dayMins / 60) * 100) / 100,
-    nightHours: Math.round((nightMins / 60) * 100) / 100,
-    incompleteCheckout: false,
-    workedHours: Math.round((workedMins / 60) * 100) / 100,
+    isFriday,
+    fridayWorked: isFriday && hasValidIn,
+    fridayHours: evaluated.fridayOvertimeHours || 0,
+    dayHours: evaluated.dayOvertimeHours || 0,
+    nightHours: evaluated.nightOvertimeHours || 0,
+    incompleteCheckout: isFriday && hasValidIn && !hasValidOut,
+    workedHours: evaluated.actualWorkedHours || 0,
   };
 }
 
@@ -343,18 +112,29 @@ export function aggregateMonthlyAttendanceOvertime(
   attendanceRecords: AttendanceRecord[] = [],
   shifts: Shift[] = [],
   employees: Employee[] = [],
-  month: string
+  month: string,
+  companySettings?: CompanySettings
 ): Map<string, AttendanceOvertimeSummary> {
   const result = new Map<string, AttendanceOvertimeSummary>();
   if (!month) return result;
 
-  // Deduplicate attendance records per employee + date, keeping the record with more complete times
-  const dedupedDayMap = new Map<string, { rec: AttendanceRecord; matchedEmp?: Employee; canonicalKey: string }>();
+  // Evaluate all attendance records first so weekly rotation / inferred shifts / cross-midnight / settings apply uniformly
+  const monthRecordsRaw = attendanceRecords.filter((rec) => rec?.date && rec.date.startsWith(month));
+  const evaluatedMonthRecords = evaluateAllAttendanceRecords(
+    monthRecordsRaw,
+    employees,
+    shifts,
+    companySettings
+  );
 
-  for (const rec of attendanceRecords) {
-    if (!rec || !rec.date || !rec.date.startsWith(month)) continue;
+  // Deduplicate by canonical employee + date
+  const dedupedDayMap = new Map<
+    string,
+    { rec: AttendanceRecord; matchedEmp?: Employee; canonicalKey: string }
+  >();
 
-    const matchedEmp = findMatchingEmployee(rec.employeeId, rec.employeeName, employees);
+  for (const rec of evaluatedMonthRecords) {
+    const matchedEmp = matchEmployeeForRecord(rec.employeeId, rec.employeeName, employees);
     const canonicalKey = matchedEmp
       ? matchedEmp.id
       : stripEmpPrefix(rec.employeeId) || (rec.employeeName || '').trim() || rec.id;
@@ -376,13 +156,16 @@ export function aggregateMonthlyAttendanceOvertime(
   }
 
   dedupedDayMap.forEach(({ rec, matchedEmp, canonicalKey }) => {
-    const breakdown = calculateRecordOvertime(rec, shifts);
+    const isFriday = isFridayDate(rec.date);
+    const hasValidIn = Boolean(rec.checkIn && rec.checkIn !== '-');
+    const hasValidOut = Boolean(rec.checkOut && rec.checkOut !== '-');
+    const fridayWorked = isFriday && hasValidIn && hasValidOut;
+    const incompleteFriday = isFriday && hasValidIn && !hasValidOut;
+    const fridayHours = rec.fridayOvertimeHours || 0;
+    const dayHours = rec.dayOvertimeHours || 0;
+    const nightHours = rec.nightOvertimeHours || 0;
 
-    if (
-      !breakdown.fridayWorked &&
-      breakdown.dayHours <= 0 &&
-      breakdown.nightHours <= 0
-    ) {
+    if (!fridayWorked && !incompleteFriday && dayHours <= 0 && nightHours <= 0) {
       return;
     }
 
@@ -392,7 +175,7 @@ export function aggregateMonthlyAttendanceOvertime(
       summary = {
         canonicalKey,
         employeeId: matchedEmp?.id || rec.employeeId || canonicalKey,
-        employeeCode: matchedEmp?.employeeCode || fallbackCode,
+        employeeCode: matchedEmp?.employeeCode || rec.employeeCode || fallbackCode,
         employeeName: matchedEmp?.name || rec.employeeName || `موظف (${fallbackCode})`,
         position: matchedEmp?.position || 'موظف',
         department: matchedEmp?.department || rec.department || 'عام',
@@ -410,25 +193,30 @@ export function aggregateMonthlyAttendanceOvertime(
         dayHours: 0,
         nightHours: 0,
         extraHoursDates: [],
+        halfDaysCount: 0,
+        totalDelayMinutes: 0,
         matchedEmployee: matchedEmp,
       };
       result.set(canonicalKey, summary);
     }
 
-    if (breakdown.fridayWorked) {
+    if (rec.halfDayDeduction) summary.halfDaysCount += 1;
+    summary.totalDelayMinutes += rec.delayMinutes || 0;
+
+    if (fridayWorked || incompleteFriday) {
       summary.fridayDaysCount += 1;
-      summary.fridayHours = Math.round((summary.fridayHours + breakdown.fridayHours) * 100) / 100;
+      summary.fridayHours = Math.round((summary.fridayHours + fridayHours) * 100) / 100;
       if (!summary.fridayDates.includes(rec.date)) {
         summary.fridayDates.push(rec.date);
       }
-      if (breakdown.incompleteCheckout) {
+      if (incompleteFriday) {
         summary.incompleteFridayCount += 1;
       }
     }
 
-    if (breakdown.dayHours > 0 || breakdown.nightHours > 0) {
-      summary.dayHours = Math.round((summary.dayHours + breakdown.dayHours) * 100) / 100;
-      summary.nightHours = Math.round((summary.nightHours + breakdown.nightHours) * 100) / 100;
+    if (dayHours > 0 || nightHours > 0) {
+      summary.dayHours = Math.round((summary.dayHours + dayHours) * 100) / 100;
+      summary.nightHours = Math.round((summary.nightHours + nightHours) * 100) / 100;
       if (!summary.extraHoursDates.includes(rec.date)) {
         summary.extraHoursDates.push(rec.date);
       }
@@ -447,11 +235,14 @@ export function applyOvertimeToPayrollRecord(
   rec: PayrollRecord,
   dayHours: number,
   nightHours: number,
-  fridayHours: number
+  fridayHours: number,
+  companySettings?: CompanySettings
 ): PayrollRecord {
+  const settings = resolveAttendanceSettings(companySettings);
   const otRateDay = rec.overtimeRateDay !== undefined ? Number(rec.overtimeRateDay) : 1.5;
   const otRateNight = rec.overtimeRateNight !== undefined ? Number(rec.overtimeRateNight) : 2.0;
-  const otRateFriday = rec.fridayOvertimeRate !== undefined ? Number(rec.fridayOvertimeRate) : 2.0;
+  const otRateFriday =
+    rec.fridayOvertimeRate !== undefined ? Number(rec.fridayOvertimeRate) : settings.fridayOvertimeRate;
   const baseSalary = Number(rec.baseSalary) >= 0 ? Number(rec.baseSalary) : 0;
   const hourlyRate = baseSalary / 240;
 

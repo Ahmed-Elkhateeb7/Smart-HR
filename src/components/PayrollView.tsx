@@ -35,7 +35,7 @@ import {
   CalendarDays,
 } from "lucide-react";
 import { motion, AnimatePresence } from "motion/react";
-import { PayrollRecord, Employee, Department, AttendanceRecord, Shift } from "../types";
+import { PayrollRecord, Employee, Department, AttendanceRecord, Shift, CompanySettings } from "../types";
 import { PayslipModal } from "./PayslipModal";
 import {
   aggregateMonthlyAttendanceOvertime,
@@ -49,6 +49,7 @@ interface PayrollViewProps {
   departments?: Department[];
   attendanceRecords?: AttendanceRecord[];
   shifts?: Shift[];
+  companySettings?: CompanySettings;
   searchTerm?: string;
   setSearchTerm?: (term: string) => void;
   onApprovePayroll: (month: string) => void;
@@ -64,6 +65,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
   departments: deptList = [],
   attendanceRecords = [],
   shifts = [],
+  companySettings,
   searchTerm,
   setSearchTerm,
   onApprovePayroll,
@@ -416,8 +418,9 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
         shifts,
         employees,
         selectedMonth,
+        companySettings,
       ),
-    [attendanceRecords, shifts, employees, selectedMonth],
+    [attendanceRecords, shifts, employees, selectedMonth, companySettings],
   );
 
   interface OvertimeRowItem {

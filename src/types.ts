@@ -48,22 +48,57 @@ export interface Employee {
   militaryStatus?: 'أدى الخدمة' | 'معفى نهائي' | 'معفى مؤقت' | 'غير مطلوب' | 'مؤجل' | string; // موقف الخدمة العسكرية
   maritalStatus?: 'أعزب' | 'متزوج' | 'متزوج ويعول' | 'مطلق' | 'أرمل' | string; // الحالة الاجتماعية
   address?: string; // العنوان
+  // Weekly shift rotation anchor fields (Saturday -> Friday cycle: 3 -> 2 -> 1 -> 3)
+  anchorShiftNumber?: 1 | 2 | 3; // الوردية المرجعية في الأسبوع المرجعي
+  anchorWeekDate?: string; // تاريخ مرجعي (YYYY-MM-DD) ضمن الأسبوع المرجعي
 }
 
-export type AttendanceStatus = 'present' | 'absent' | 'late' | 'leave' | 'early_leave' | 'sick_leave' | 'casual_leave' | 'annual_leave' | 'mission' | 'work_injury';
+export type AttendanceStatus =
+  | 'present'
+  | 'absent'
+  | 'late'
+  | 'leave'
+  | 'early_leave'
+  | 'sick_leave'
+  | 'casual_leave'
+  | 'annual_leave'
+  | 'mission'
+  | 'work_injury'
+  | 'incomplete';
 
 export interface AttendanceRecord {
   id: string;
   employeeId: string;
+  employeeCode?: string;
   employeeName: string;
   department: string;
   date: string; // YYYY-MM-DD
-  checkIn: string; // HH:MM
-  checkOut: string; // HH:MM
+  dayNameAr?: string; // اليوم بالعربي
+  checkIn: string; // HH:MM or '-'
+  checkOut: string; // HH:MM or '-'
   delayMinutes: number;
   earlyLeaveMinutes: number;
   status: AttendanceStatus;
   shiftName: string;
+  shiftId?: string;
+  shiftNumber?: 1 | 2 | 3 | 'friday_1' | 'friday_2';
+  isInferredShift?: boolean;
+  isAuthorizedFriday?: boolean;
+  actualWorkedMinutes?: number;
+  actualWorkedHours?: number;
+  halfDayDeduction?: boolean;
+  halfDayReason?: string;
+  regularOvertimeHours?: number;
+  dayOvertimeHours?: number;
+  nightOvertimeHours?: number;
+  fridayOvertimeHours?: number;
+  pendingLargeOvertimeHours?: number;
+  approvedLargeOvertime?: boolean;
+  needsReview?: boolean;
+  reviewReasons?: string[];
+  reviewNotes?: string;
+  duplicatePunchesRemoved?: number;
+  crossMidnight?: boolean;
   notes?: string;
   // GPS & Mobile Geofence tracking fields
   userLat?: number;
@@ -189,6 +224,26 @@ export interface CompanySettings {
   companyAddress?: string; // عنوان أو اسم مقر الشركة
   enableGeofenceAttendance?: boolean; // تفعيل ميزة حضور الموبايل بالموقع الجغرافي
   allowOutsideGeofenceWithWarning?: boolean; // السماح بالتسجيل خارج النطاق مع إشعار تحذيري
+  // Configurable Attendance, Rotation, Half-day & Overtime Rules
+  checkInGraceMinutes?: number; // سماح الدخول بالدقائق (افتراضي 30)
+  earlyLeaveGraceMinutes?: number; // سماح الخروج المبكر بالدقائق (افتراضي 5)
+  delayCalculationMode?: 'from_shift_start' | 'after_grace'; // احتساب التأخير من بداية الوردية أم بعد السماح
+  duplicatePunchWindowMinutes?: number; // نافذة إزالة البصمات المكررة بالدقائق (افتراضي 5)
+  halfDayMode?: 'less_than_half_shift' | 'delay_plus_early_threshold'; // قاعدة خصم النصف يوم
+  halfDayDelayThresholdMinutes?: number; // حد دقائق التأخير+الانصراف المبكر لخصم نصف يوم (افتراضي 120)
+  overtimeMinMinutes?: number; // الحد الأدنى لاحتساب الإضافي بعد نهاية الوردية (افتراضي 30)
+  overtimeRoundingMinutes?: 0 | 15 | 30; // تقريب الإضافي لأقرب (0=بدون، 15، 30 دقيقة)
+  requireFullShiftForOvertime?: boolean; // اشتراط إتمام ساعات الوردية الأساسية قبل احتساب إضافي
+  largeOvertimeAlertHours?: number; // حد تنبيه الإضافي الكبير بالساعات (افتراضي 4)
+  autoCreditUnreviewedLargeOvertime?: boolean; // اعتماد الإضافي الكبير تلقائياً بدون مراجعة (افتراضي لا)
+  fridayOvertimeMode?: 'all_hours_friday_ot' | 'split_8h_plus_4h' | 'day_plus_ot'; // نظام إضافي الجمعة
+  fridayBaseHours?: number; // الساعات الأساسية للجمعة في حالة التقسيم (افتراضي 8)
+  fridayOvertimeRate?: number; // معامل أجر ساعة إضافي الجمعة (افتراضي 2.0)
+  fridayNightSplitAtMidnight?: boolean; // تقسيم وردية الجمعة الليلية عند منتصف الليل (افتراضي لا)
+  shift3FridayRule?: 'review' | 'allow_friday_1' | 'allow_friday_2' | 'disallow'; // قاعدة عمل موظف الوردية 3 يوم الجمعة
+  defaultAnchorWeekDate?: string; // تاريخ مرجعي افتراضي للأسبوع المرجعي (السبت-الجمعة)
+  nightStartHour?: number; // بداية الإضافي الليلي (افتراضي 20)
+  nightEndHour?: number; // نهاية الإضافي الليلي (افتراضي 6)
 }
 
 export interface MobilePunchPayload {

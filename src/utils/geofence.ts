@@ -175,14 +175,22 @@ export function validateAndProcessPunch(
     };
   }
 
-  // Determine matched shift
-  let matchedShiftName = 'الوردية الصباحية';
+  // Determine matched shift using 24h circular distance & Friday awareness
+  let matchedShiftName = 'الوردية الصباحية الأساسية';
   if (shifts.length > 0) {
+    const isFri = now.getDay() === 5;
+    const dayFiltered = shifts.filter((s) =>
+      isFri
+        ? s.activeDays?.includes('الجمعة')
+        : !s.activeDays || s.activeDays.some((d) => d !== 'الجمعة')
+    );
+    const pool = dayFiltered.length > 0 ? dayFiltered : shifts;
     let bestDiff = Infinity;
     const currentMins = now.getHours() * 60 + now.getMinutes();
-    for (const s of shifts) {
+    for (const s of pool) {
       const [sH, sM] = s.startTime.split(':').map(Number);
-      const diff = Math.abs(sH * 60 + sM - currentMins);
+      const rawDiff = Math.abs(sH * 60 + sM - currentMins);
+      const diff = Math.min(rawDiff, 1440 - rawDiff);
       if (diff < bestDiff) {
         bestDiff = diff;
         matchedShiftName = s.name;

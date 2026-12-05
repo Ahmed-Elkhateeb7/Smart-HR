@@ -1,5 +1,5 @@
-import { BiometricDevice, BiometricPunchLog, BiometricSyncSettings, Employee, Shift, AttendanceRecord } from '../types';
-import { fixAttendanceRecord } from '../components/AttendanceView';
+import { BiometricDevice, BiometricPunchLog, BiometricSyncSettings, Employee, Shift, AttendanceRecord, CompanySettings } from '../types';
+import { pairEmployeePunches, parseYMDLocal, RawPunchEvent, evaluateAttendanceRecord } from './attendanceEngine';
 
 export interface DeviceDiagnosticResult {
   success: boolean;
@@ -290,7 +290,8 @@ export function processBiometricPunchesToAttendance(
   employees: Employee[],
   shifts: Shift[],
   existingAttendance: AttendanceRecord[],
-  onAddEmployee?: (emp: Employee) => void
+  onAddEmployee?: (emp: Employee) => void,
+  companySettings?: CompanySettings
 ): {
   updatedAttendance: AttendanceRecord[];
   newEmployeesCreated: Employee[];
@@ -307,11 +308,13 @@ export function processBiometricPunchesToAttendance(
   }
 
   // 1. Sort punches chronologically
-  const sortedPunches = [...punches].sort(
-    (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
-  );
+  const sortedPunches = [...punches].sort((a, b) => {
+    const aMs = new Date(`${a.date}T${a.time.slice(0, 5)}:00`).getTime();
+    const bMs = new Date(`${b.date}T${b.time.slice(0, 5)}:00`).getTime();
+    return aMs - bMs;
+  });
 
-  // 2. Group by employeeCode & date
+  // 2. Build employee lookup map
   const employeeMap = new Map<string, Employee>();
   employees.forEach((e) => {
     if (e.id) employeeMap.set(e.id, e);
@@ -321,19 +324,19 @@ export function processBiometricPunchesToAttendance(
     if (numId) employeeMap.set(numId, e);
   });
 
-  const groupedByEmpAndDate = new Map<string, BiometricPunchLog[]>();
+  // 3. Group punches by employeeCode (NOT strictly by date, so cross-midnight Shift 3 & Friday Shift 2 pair cleanly!)
+  const groupedByEmp = new Map<string, BiometricPunchLog[]>();
   sortedPunches.forEach((p) => {
-    const key = `${p.employeeCode.trim()}___${p.date.trim()}`;
-    if (!groupedByEmpAndDate.has(key)) {
-      groupedByEmpAndDate.set(key, []);
+    const rawCode = p.employeeCode.trim();
+    if (!groupedByEmp.has(rawCode)) {
+      groupedByEmp.set(rawCode, []);
     }
-    groupedByEmpAndDate.get(key)!.push(p);
+    groupedByEmp.get(rawCode)!.push(p);
   });
 
   const newEmployeesCreated: Employee[] = [];
   const generatedAttendanceMap = new Map<string, AttendanceRecord>();
 
-  // Load existing records into map
   existingAttendance.forEach((rec) => {
     const key = `${rec.employeeId || rec.employeeName}___${rec.date}`;
     generatedAttendanceMap.set(key, rec);
@@ -341,30 +344,27 @@ export function processBiometricPunchesToAttendance(
 
   const processedEmployeesSet = new Set<string>();
 
-  groupedByEmpAndDate.forEach((dayPunches, key) => {
-    const [rawCode, dStr] = key.split('___');
+  groupedByEmp.forEach((empLogs, rawCode) => {
     let matchedEmp = employeeMap.get(rawCode) || employeeMap.get(rawCode.replace(/\D/g, ''));
 
     if (!matchedEmp) {
-      // Find by name in dayPunches
-      const extractedName = dayPunches[0]?.employeeName;
+      const extractedName = empLogs[0]?.employeeName;
       if (extractedName && !extractedName.startsWith('موظف كود')) {
         matchedEmp = employees.find((e) => e.name.trim() === extractedName.trim());
       }
     }
 
     if (!matchedEmp) {
-      // Auto-register new employee
       const newEmp: Employee = {
         id: `emp-bio-${rawCode}`,
         employeeCode: rawCode,
-        name: dayPunches[0]?.employeeName || `موظف بصمة رقم (${rawCode})`,
+        name: empLogs[0]?.employeeName || `موظف بصمة رقم (${rawCode})`,
         position: 'موظف بصمة',
         department: 'عام',
         iqamaOrIdNumber: rawCode,
         phone: '',
         email: '',
-        joinDate: dStr || new Date().toISOString().split('T')[0],
+        joinDate: empLogs[0]?.date || new Date().toISOString().split('T')[0],
         iqamaExpiryDate: '',
         contractType: '',
         contractExpiryDate: '',
@@ -388,35 +388,58 @@ export function processBiometricPunchesToAttendance(
 
     processedEmployeesSet.add(matchedEmp.id);
 
-    // Extract checkIn and checkOut
-    // Sort times
-    const times = dayPunches.map((p) => p.time.slice(0, 5)).sort();
-    const checkIn = times[0] || '08:00';
-    let checkOut = times.length > 1 ? times[times.length - 1] : '-';
-    if (checkOut === checkIn) {
-      checkOut = '-';
+    const rawEvents: RawPunchEvent[] = [];
+    for (const log of empLogs) {
+      const parsedDate = parseYMDLocal(log.date);
+      const timeStr = (log.time || '').slice(0, 5);
+      if (!parsedDate || !/^\d{2}:\d{2}$/.test(timeStr)) continue;
+      const [h, m] = timeStr.split(':').map(Number);
+      const dtMs = new Date(parsedDate.y, parsedDate.m - 1, parsedDate.d, h, m, 0).getTime();
+      rawEvents.push({
+        dtMs,
+        dateStr: log.date,
+        timeStr,
+        punchType:
+          log.punchType === 'check_in' || log.punchType === 'break_in'
+            ? 'in'
+            : log.punchType === 'check_out' || log.punchType === 'break_out'
+            ? 'out'
+            : undefined,
+        sourceNote: 'مزامنة تلقائية من جهاز البصمة',
+      });
     }
 
-    const recKey = `${matchedEmp.id}___${dStr}`;
-    const existingRec = generatedAttendanceMap.get(recKey);
+    const pairedRecords = pairEmployeePunches(rawEvents, matchedEmp, shifts, companySettings);
 
-    const baseRecord: AttendanceRecord = {
-      id: existingRec?.id || `att-bio-${matchedEmp.id}-${dStr}`,
-      employeeId: matchedEmp.id,
-      employeeName: matchedEmp.name,
-      department: matchedEmp.department || 'عام',
-      date: dStr,
-      checkIn: existingRec && existingRec.checkIn && existingRec.checkIn !== '-' ? existingRec.checkIn : checkIn,
-      checkOut: checkOut !== '-' ? checkOut : (existingRec?.checkOut || '-'),
-      shiftName: existingRec?.shiftName || 'الوردية الصباحية الأساسية',
-      delayMinutes: 0,
-      earlyLeaveMinutes: 0,
-      status: 'present',
-      notes: existingRec?.notes ? `${existingRec.notes} | مزامنة بصمة تلقائية` : 'مزامنة تلقائية من جهاز البصمة',
-    };
-
-    const fixed = fixAttendanceRecord(baseRecord, shifts);
-    generatedAttendanceMap.set(recKey, fixed);
+    for (const rec of pairedRecords) {
+      const recKey = `${matchedEmp.id}___${rec.date}`;
+      const existingRec = generatedAttendanceMap.get(recKey);
+      if (existingRec) {
+        const mergedIn =
+          existingRec.checkIn && existingRec.checkIn !== '-' ? existingRec.checkIn : rec.checkIn;
+        const mergedOut =
+          rec.checkOut && rec.checkOut !== '-' ? rec.checkOut : existingRec.checkOut || '-';
+        generatedAttendanceMap.set(
+          recKey,
+          evaluateAttendanceRecord(
+            {
+              ...existingRec,
+              ...rec,
+              checkIn: mergedIn,
+              checkOut: mergedOut,
+              notes: existingRec.notes
+                ? `${existingRec.notes} | مزامنة بصمة تلقائية`
+                : rec.notes,
+            },
+            matchedEmp,
+            shifts,
+            companySettings
+          )
+        );
+      } else {
+        generatedAttendanceMap.set(recKey, rec);
+      }
+    }
   });
 
   return {

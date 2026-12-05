@@ -23,6 +23,7 @@ import {
 } from 'lucide-react';
 import { CompanySettings } from '../types';
 import { getCurrentUserLocation } from '../utils/geofence';
+import { resolveAttendanceSettings } from '../utils/attendanceEngine';
 
 interface SettingsViewProps {
   darkMode: boolean;
@@ -57,6 +58,52 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   const [enableGeofence, setEnableGeofence] = useState<boolean>(companySettings?.enableGeofenceAttendance ?? true);
   const [allowOutsideWarning, setAllowOutsideWarning] = useState<boolean>(companySettings?.allowOutsideGeofenceWithWarning ?? false);
 
+  // Attendance, Shifts & Overtime Rules State (Configurable)
+  const resolvedRules = resolveAttendanceSettings(companySettings);
+  const [checkInGraceMinutes, setCheckInGraceMinutes] = useState<number>(resolvedRules.checkInGraceMinutes);
+  const [earlyLeaveGraceMinutes, setEarlyLeaveGraceMinutes] = useState<number>(resolvedRules.earlyLeaveGraceMinutes);
+  const [delayCalculationMode, setDelayCalculationMode] = useState<'from_shift_start' | 'after_grace'>(
+    resolvedRules.delayCalculationMode
+  );
+  const [duplicatePunchWindowMinutes, setDuplicatePunchWindowMinutes] = useState<number>(
+    resolvedRules.duplicatePunchWindowMinutes
+  );
+  const [halfDayMode, setHalfDayMode] = useState<'less_than_half_shift' | 'delay_plus_early_threshold'>(
+    resolvedRules.halfDayMode
+  );
+  const [halfDayDelayThresholdMinutes, setHalfDayDelayThresholdMinutes] = useState<number>(
+    resolvedRules.halfDayDelayThresholdMinutes
+  );
+  const [overtimeMinMinutes, setOvertimeMinMinutes] = useState<number>(resolvedRules.overtimeMinMinutes);
+  const [overtimeRoundingMinutes, setOvertimeRoundingMinutes] = useState<0 | 15 | 30>(
+    resolvedRules.overtimeRoundingMinutes
+  );
+  const [requireFullShiftForOvertime, setRequireFullShiftForOvertime] = useState<boolean>(
+    resolvedRules.requireFullShiftForOvertime
+  );
+  const [largeOvertimeAlertHours, setLargeOvertimeAlertHours] = useState<number>(
+    resolvedRules.largeOvertimeAlertHours
+  );
+  const [autoCreditUnreviewedLargeOvertime, setAutoCreditUnreviewedLargeOvertime] = useState<boolean>(
+    resolvedRules.autoCreditUnreviewedLargeOvertime
+  );
+  const [fridayOvertimeMode, setFridayOvertimeMode] = useState<
+    'all_hours_friday_ot' | 'split_8h_plus_4h' | 'day_plus_ot'
+  >(resolvedRules.fridayOvertimeMode);
+  const [fridayBaseHours, setFridayBaseHours] = useState<number>(resolvedRules.fridayBaseHours);
+  const [fridayOvertimeRate, setFridayOvertimeRate] = useState<number>(resolvedRules.fridayOvertimeRate);
+  const [fridayNightSplitAtMidnight, setFridayNightSplitAtMidnight] = useState<boolean>(
+    resolvedRules.fridayNightSplitAtMidnight
+  );
+  const [shift3FridayRule, setShift3FridayRule] = useState<
+    'review' | 'allow_friday_1' | 'allow_friday_2' | 'disallow'
+  >(resolvedRules.shift3FridayRule);
+  const [defaultAnchorWeekDate, setDefaultAnchorWeekDate] = useState<string>(
+    resolvedRules.defaultAnchorWeekDate
+  );
+  const [nightStartHour, setNightStartHour] = useState<number>(resolvedRules.nightStartHour);
+  const [nightEndHour, setNightEndHour] = useState<number>(resolvedRules.nightEndHour);
+
   const [isLocatingHQ, setIsLocatingHQ] = useState(false);
   const [locateSuccess, setLocateSuccess] = useState<string | null>(null);
   const [locateError, setLocateError] = useState<string | null>(null);
@@ -76,6 +123,27 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setCompanyAddress(companySettings.companyAddress || 'المقر الرئيسي للشركة');
       setEnableGeofence(companySettings.enableGeofenceAttendance ?? true);
       setAllowOutsideWarning(companySettings.allowOutsideGeofenceWithWarning ?? false);
+
+      const nextRules = resolveAttendanceSettings(companySettings);
+      setCheckInGraceMinutes(nextRules.checkInGraceMinutes);
+      setEarlyLeaveGraceMinutes(nextRules.earlyLeaveGraceMinutes);
+      setDelayCalculationMode(nextRules.delayCalculationMode);
+      setDuplicatePunchWindowMinutes(nextRules.duplicatePunchWindowMinutes);
+      setHalfDayMode(nextRules.halfDayMode);
+      setHalfDayDelayThresholdMinutes(nextRules.halfDayDelayThresholdMinutes);
+      setOvertimeMinMinutes(nextRules.overtimeMinMinutes);
+      setOvertimeRoundingMinutes(nextRules.overtimeRoundingMinutes);
+      setRequireFullShiftForOvertime(nextRules.requireFullShiftForOvertime);
+      setLargeOvertimeAlertHours(nextRules.largeOvertimeAlertHours);
+      setAutoCreditUnreviewedLargeOvertime(nextRules.autoCreditUnreviewedLargeOvertime);
+      setFridayOvertimeMode(nextRules.fridayOvertimeMode);
+      setFridayBaseHours(nextRules.fridayBaseHours);
+      setFridayOvertimeRate(nextRules.fridayOvertimeRate);
+      setFridayNightSplitAtMidnight(nextRules.fridayNightSplitAtMidnight);
+      setShift3FridayRule(nextRules.shift3FridayRule);
+      setDefaultAnchorWeekDate(nextRules.defaultAnchorWeekDate);
+      setNightStartHour(nextRules.nightStartHour);
+      setNightEndHour(nextRules.nightEndHour);
     }
   }, [companySettings]);
 
@@ -147,6 +215,25 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       companyAddress: companyAddress || 'المقر الرئيسي للشركة',
       enableGeofenceAttendance: enableGeofence,
       allowOutsideGeofenceWithWarning: allowOutsideWarning,
+      checkInGraceMinutes: Math.max(0, Number(checkInGraceMinutes) || 0),
+      earlyLeaveGraceMinutes: Math.max(0, Number(earlyLeaveGraceMinutes) || 0),
+      delayCalculationMode,
+      duplicatePunchWindowMinutes: Math.max(1, Number(duplicatePunchWindowMinutes) || 5),
+      halfDayMode,
+      halfDayDelayThresholdMinutes: Math.max(15, Number(halfDayDelayThresholdMinutes) || 120),
+      overtimeMinMinutes: Math.max(0, Number(overtimeMinMinutes) || 0),
+      overtimeRoundingMinutes,
+      requireFullShiftForOvertime,
+      largeOvertimeAlertHours: Math.max(1, Number(largeOvertimeAlertHours) || 4),
+      autoCreditUnreviewedLargeOvertime,
+      fridayOvertimeMode,
+      fridayBaseHours: Math.max(0, Number(fridayBaseHours) || 0),
+      fridayOvertimeRate: Math.max(0.5, Number(fridayOvertimeRate) || 2),
+      fridayNightSplitAtMidnight,
+      shift3FridayRule,
+      defaultAnchorWeekDate: defaultAnchorWeekDate || '2026-01-03',
+      nightStartHour: Math.max(0, Math.min(23, Number(nightStartHour) || 20)),
+      nightEndHour: Math.max(0, Math.min(23, Number(nightEndHour) || 6)),
     };
 
     if (onUpdateCompanySettings) {
@@ -532,6 +619,327 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 }`}
               />
             </button>
+          </div>
+        </div>
+
+        {/* Attendance, Shifts Rotation, Half-Day & Overtime Rules */}
+        <div className="md:col-span-2 p-6 rounded-3xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-xs space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-100 dark:border-slate-700">
+            <div className="flex items-center gap-2">
+              <Clock className="w-5 h-5 text-blue-600" />
+              <h3 className="font-extrabold text-sm text-slate-900 dark:text-white">
+                سياسات الحضور والتأخير والنصف يوم والإضافي والجمعة والتدوير
+              </h3>
+            </div>
+            <span className="px-2.5 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950 text-blue-700 dark:text-blue-300 font-bold text-[10px]">
+              قواعد مرنة بالكامل
+            </span>
+          </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+            {/* Grace & Delays */}
+            <div className="p-4 rounded-2xl bg-slate-50/70 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 space-y-3">
+              <h4 className="font-extrabold text-xs text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                <ShieldCheck className="w-4 h-4 text-emerald-600" />
+                <span>السماحات وحساب التأخير وتكرار البصمة</span>
+              </h4>
+
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                  فترة سماح الدخول (دقائق)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={120}
+                  value={checkInGraceMinutes}
+                  onChange={(e) => setCheckInGraceMinutes(Number(e.target.value))}
+                  className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                />
+              </div>
+
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                  طريقة حساب التأخير بعد تجاوز السماح
+                </label>
+                <select
+                  value={delayCalculationMode}
+                  onChange={(e) =>
+                    setDelayCalculationMode(e.target.value as 'from_shift_start' | 'after_grace')
+                  }
+                  className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                >
+                  <option value="from_shift_start">التأخير من بداية الوردية الأصلية (الافتراضي)</option>
+                  <option value="after_grace">التأخير بعد انتهاء فترة السماح فقط</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                  فترة سماح الخروج المبكر (دقائق)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  max={60}
+                  value={earlyLeaveGraceMinutes}
+                  onChange={(e) => setEarlyLeaveGraceMinutes(Number(e.target.value))}
+                  className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                />
+              </div>
+
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                  نافذة دمج البصمات المكررة (أقل من X دقيقة)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={60}
+                  value={duplicatePunchWindowMinutes}
+                  onChange={(e) => setDuplicatePunchWindowMinutes(Number(e.target.value))}
+                  className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                />
+              </div>
+            </div>
+
+            {/* Half-day & Regular Overtime */}
+            <div className="p-4 rounded-2xl bg-slate-50/70 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 space-y-3">
+              <h4 className="font-extrabold text-xs text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                <Sparkles className="w-4 h-4 text-amber-600" />
+                <span>النصف يوم والإضافي للأيام العادية</span>
+              </h4>
+
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                  شرط احتساب خصم نصف يوم
+                </label>
+                <select
+                  value={halfDayMode}
+                  onChange={(e) =>
+                    setHalfDayMode(
+                      e.target.value as 'less_than_half_shift' | 'delay_plus_early_threshold'
+                    )
+                  }
+                  className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                >
+                  <option value="less_than_half_shift">إذا قلّت ساعات العمل الفعلية عن نصف الوردية</option>
+                  <option value="delay_plus_early_threshold">إذا بلغ (التأخير + الانصراف المبكر) حد الدقائق</option>
+                </select>
+              </div>
+
+              {halfDayMode === 'delay_plus_early_threshold' && (
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    حد التأخير + الانصراف لخصم نصف يوم (دقائق)
+                  </label>
+                  <input
+                    type="number"
+                    min={15}
+                    max={480}
+                    value={halfDayDelayThresholdMinutes}
+                    onChange={(e) => setHalfDayDelayThresholdMinutes(Number(e.target.value))}
+                    className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                  />
+                </div>
+              )}
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    أقل مدة للإضافي (د)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={120}
+                    value={overtimeMinMinutes}
+                    onChange={(e) => setOvertimeMinMinutes(Number(e.target.value))}
+                    className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    تقريب الإضافي
+                  </label>
+                  <select
+                    value={overtimeRoundingMinutes}
+                    onChange={(e) =>
+                      setOvertimeRoundingMinutes(Number(e.target.value) as 0 | 15 | 30)
+                    }
+                    className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                  >
+                    <option value={0}>دقيق (بدون تقريب)</option>
+                    <option value={15}>أقرب 15 دقيقة</option>
+                    <option value={30}>أقرب 30 دقيقة</option>
+                  </select>
+                </div>
+              </div>
+
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                  تنبيه الإضافي الكبير (أكثر من X ساعات)
+                </label>
+                <input
+                  type="number"
+                  min={1}
+                  max={16}
+                  step={0.5}
+                  value={largeOvertimeAlertHours}
+                  onChange={(e) => setLargeOvertimeAlertHours(Number(e.target.value))}
+                  className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                />
+              </div>
+
+              <label className="flex items-center gap-2 font-bold text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={requireFullShiftForOvertime}
+                  onChange={(e) => setRequireFullShiftForOvertime(e.target.checked)}
+                  className="rounded border-slate-300 text-blue-600"
+                />
+                <span>اشتراط إكمال ساعات الوردية لاحتساب الإضافي</span>
+              </label>
+
+              <label className="flex items-center gap-2 font-bold text-slate-700 dark:text-slate-300 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoCreditUnreviewedLargeOvertime}
+                  onChange={(e) => setAutoCreditUnreviewedLargeOvertime(e.target.checked)}
+                  className="rounded border-slate-300 text-blue-600"
+                />
+                <span>ترحيل الإضافي الكبير تلقائياً قبل اعتماد HR</span>
+              </label>
+            </div>
+
+            {/* Friday Rules & Weekly Rotation */}
+            <div className="p-4 rounded-2xl bg-slate-50/70 dark:bg-slate-900/50 border border-slate-200 dark:border-slate-700 space-y-3">
+              <h4 className="font-extrabold text-xs text-slate-800 dark:text-slate-200 flex items-center gap-1.5">
+                <Radio className="w-4 h-4 text-purple-600" />
+                <span>قواعد يوم الجمعة والتدوير الأسبوعي</span>
+              </h4>
+
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                  سياسة احتساب عمل يوم الجمعة
+                </label>
+                <select
+                  value={fridayOvertimeMode}
+                  onChange={(e) =>
+                    setFridayOvertimeMode(
+                      e.target.value as 'all_hours_friday_ot' | 'split_8h_plus_4h' | 'day_plus_ot'
+                    )
+                  }
+                  className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                >
+                  <option value="all_hours_friday_ot">كل ساعات الجمعة = ساعات إضافي جمعة (12 س)</option>
+                  <option value="split_8h_plus_4h">8 ساعات أساسي + ما زاد إضافي جمعة (4 س)</option>
+                  <option value="day_plus_ot">يوم عمل + إضافي لما زاد عن الساعات الأساسية</option>
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    أساس الجمعة (س)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    max={12}
+                    value={fridayBaseHours}
+                    onChange={(e) => setFridayBaseHours(Number(e.target.value))}
+                    className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    مضاعف الجمعة
+                  </label>
+                  <input
+                    type="number"
+                    min={1}
+                    max={4}
+                    step={0.25}
+                    value={fridayOvertimeRate}
+                    onChange={(e) => setFridayOvertimeRate(Number(e.target.value))}
+                    className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                  />
+                </div>
+              </div>
+
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                  حكم عمل موظف الوردية 3 يوم الجمعة
+                </label>
+                <select
+                  value={shift3FridayRule}
+                  onChange={(e) =>
+                    setShift3FridayRule(
+                      e.target.value as 'review' | 'allow_friday_1' | 'allow_friday_2' | 'disallow'
+                    )
+                  }
+                  className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                >
+                  <option value="review">احتساب جمعة + تنبيه مراجعة HR (الافتراضي)</option>
+                  <option value="allow_friday_1">مصرّح له بوردية الجمعة 1 (08:00 - 20:00)</option>
+                  <option value="allow_friday_2">مصرّح له بوردية الجمعة 2 (20:00 - 08:00)</option>
+                  <option value="disallow">غير مصرّح (تسجيل مخالفة للمراجعة)</option>
+                </select>
+              </div>
+
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                    تاريخ الأسبوع المرجعي
+                  </label>
+                  <input
+                    type="date"
+                    value={defaultAnchorWeekDate}
+                    onChange={(e) => setDefaultAnchorWeekDate(e.target.value)}
+                    className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                  />
+                </div>
+                <div className="grid grid-cols-2 gap-1">
+                  <div>
+                    <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                      بداية الليل
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={23}
+                      value={nightStartHour}
+                      onChange={(e) => setNightStartHour(Number(e.target.value))}
+                      className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                      نهاية الليل
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      max={23}
+                      value={nightEndHour}
+                      onChange={(e) => setNightEndHour(Number(e.target.value))}
+                      className="w-full p-2 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              <label className="flex items-center gap-2 font-bold text-slate-700 dark:text-slate-300 cursor-pointer pt-1">
+                <input
+                  type="checkbox"
+                  checked={fridayNightSplitAtMidnight}
+                  onChange={(e) => setFridayNightSplitAtMidnight(e.target.checked)}
+                  className="rounded border-slate-300 text-blue-600"
+                />
+                <span>تقسيم وردية جمعة 2 بعد منتصف الليل (00:00) على يوم السبت</span>
+              </label>
+            </div>
           </div>
         </div>
       </form>

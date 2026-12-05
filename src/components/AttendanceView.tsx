@@ -38,7 +38,9 @@ import {
   Navigation,
   Copy,
   ExternalLink,
-  ShieldCheck
+  ShieldCheck,
+  AlertTriangle,
+  BarChart3
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import {
@@ -58,6 +60,20 @@ import {
   processBiometricPunchesToAttendance,
   testBiometricConnection,
 } from '../utils/biometricSync';
+import {
+  addDaysYMD,
+  buildMonthlyEmployeeSummaries,
+  evaluateAllAttendanceRecords,
+  evaluateAttendanceRecord,
+  getArabicDayName,
+  getSaturdayWeekStartYMD,
+  matchEmployeeForRecord,
+  pairEmployeePunches,
+  parseTimeToMinutes,
+  parseYMDLocal,
+  RawPunchEvent,
+  resolveAttendanceSettings,
+} from '../utils/attendanceEngine';
 import { BiometricDeviceModal } from './biometric/BiometricDeviceModal';
 import { BiometricSyncModal } from './biometric/BiometricSyncModal';
 import { BiometricBridgeModal } from './biometric/BiometricBridgeModal';
@@ -142,159 +158,13 @@ export const formatEmployeeDisplayName = (
 
 export const fixAttendanceRecord = (
   rec: AttendanceRecord,
-  shiftsList?: Shift[]
+  shiftsList?: Shift[],
+  employee?: Employee,
+  companySettings?: CompanySettings
 ): AttendanceRecord => {
-  if (!rec) return rec;
-  let checkIn = rec.checkIn || '08:00';
-  let checkOut = rec.checkOut || '16:00';
-
-  const getDayNameFromDate = (dateStr: string) => {
-    if (!dateStr) return '';
-    const match = String(dateStr).trim().match(/^(\d{4})-(\d{1,2})-(\d{1,2})/);
-    const dateObj = match
-      ? new Date(parseInt(match[1], 10), parseInt(match[2], 10) - 1, parseInt(match[3], 10))
-      : new Date(dateStr);
-    if (isNaN(dateObj.getTime())) return '';
-    const days = ['الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس', 'الجمعة', 'السبت'];
-    return days[dateObj.getDay()];
-  };
-
-  const getMinutes = (timeStr: string) => {
-    if (!timeStr || timeStr === '-') return 0;
-    const [h, m] = timeStr.split(':').map(Number);
-    if (isNaN(h) || isNaN(m)) return 0;
-    return h * 60 + m;
-  };
-
-  const getDistance = (t1: string, t2: string) => {
-    const m1 = getMinutes(t1);
-    const m2 = getMinutes(t2);
-    const diff = Math.abs(m1 - m2);
-    return Math.min(diff, 24 * 60 - diff);
-  };
-
-  // Filter shifts by active day if date is present
-  let validShifts = shiftsList || [];
-  if (validShifts.length > 0 && rec.date) {
-    const dayName = getDayNameFromDate(rec.date);
-    const dayFiltered = validShifts.filter(s => s.activeDays && s.activeDays.includes(dayName));
-    if (dayFiltered.length > 0) {
-      validShifts = dayFiltered;
-    }
-  }
-
-  // Determine shift automatically based on closest checkIn time
-  let shiftStartTime = '08:00';
-  let graceMinutes = 15;
-  let assignedShiftName = rec.shiftName || 'الوردية الصباحية الأساسية';
-  let closestShift: Shift | null = null;
-
-  if (validShifts.length > 0 && checkIn !== '-') {
-    closestShift = validShifts[0];
-    let minDistance = Infinity;
-
-    for (const shift of validShifts) {
-      if (shift.startTime) {
-        const dist = getDistance(checkIn, shift.startTime);
-        // Add a slight preference for shifts that match the record's current shift if distance is similar
-        const isCurrentShift = (shift.name === rec.shiftName || shift.id === rec.shiftName);
-        const adjustedDist = isCurrentShift ? dist - 30 : dist; // 30 minutes bias
-        
-        if (adjustedDist < minDistance) {
-          minDistance = adjustedDist;
-          closestShift = shift;
-        }
-      }
-    }
-
-    if (closestShift) {
-      shiftStartTime = closestShift.startTime || '08:00';
-      assignedShiftName = closestShift.name;
-      if (closestShift.gracePeriodMinutes !== undefined && !isNaN(Number(closestShift.gracePeriodMinutes))) {
-        graceMinutes = Number(closestShift.gracePeriodMinutes);
-      }
-    }
-  } else if (validShifts.length > 0) {
-     // If no checkIn time, fallback to original logic
-     const matchedShift = validShifts.find(
-      (s) => s.name === rec.shiftName || s.id === rec.shiftName
-    ) || validShifts[0];
-
-    if (matchedShift) {
-      closestShift = matchedShift;
-      shiftStartTime = matchedShift.startTime || '08:00';
-      assignedShiftName = matchedShift.name;
-      if (matchedShift.gracePeriodMinutes !== undefined && !isNaN(Number(matchedShift.gracePeriodMinutes))) {
-        graceMinutes = Number(matchedShift.gracePeriodMinutes);
-      }
-    }
-  }
-
-  // ONLY AFTER FINDING THE SHIFT, check if checkIn and checkOut are inverted!
-  // If we swapped them blindly before, a night shift checkIn (23:00) and checkOut (08:00) 
-  // would be swapped into Morning Shift.
-  if (closestShift && checkIn !== '-' && checkOut !== '-' && checkOut !== '') {
-    if (checkIn > checkOut) {
-      const distNoSwap = getDistance(checkIn, shiftStartTime);
-      const distSwap = getDistance(checkOut, shiftStartTime);
-      // If swapping them makes it significantly closer to shift start, it was likely inverted!
-      if (distSwap < distNoSwap - 120) { 
-        const temp = checkIn;
-        checkIn = checkOut;
-        checkOut = temp;
-      }
-    }
-  }
-
-  // Recalculate delay if checkIn is a valid time
-  let delayMinutes = 0;
-  let earlyLeaveMinutes = rec.earlyLeaveMinutes || 0;
-  
-  if (checkIn !== '-') {
-    const checkInMins = getMinutes(checkIn);
-    const targetMins = getMinutes(shiftStartTime);
-    
-    // Calculate delay considering 24h wrap-around
-    let diff = checkInMins - targetMins;
-    if (diff < -12 * 60) diff += 24 * 60; // Check-in is just after midnight, target is before
-    if (diff > 12 * 60) diff -= 24 * 60;  // Check-in is before midnight, target is after
-    
-    if (diff > graceMinutes) {
-      // Delay is counted fully from the start time once grace period is exceeded
-      delayMinutes = diff;
-    }
-  }
-
-  // Calculate early leave if checkOut is a valid time
-  if (checkOut !== '-' && closestShift && closestShift.endTime) {
-    const checkOutMins = getMinutes(checkOut);
-    const endTargetMins = getMinutes(closestShift.endTime);
-
-    let diff = endTargetMins - checkOutMins;
-    if (diff < -12 * 60) diff += 24 * 60;
-    if (diff > 12 * 60) diff -= 24 * 60;
-
-    if (diff > 0) {
-      earlyLeaveMinutes = diff;
-    } else {
-      earlyLeaveMinutes = 0;
-    }
-  }
-
-  let status = rec.status;
-  if (status === 'present' || status === 'late' || !status) {
-    status = (delayMinutes > 0) ? 'late' : 'present';
-  }
-
-  return {
-    ...rec,
-    checkIn,
-    checkOut,
-    delayMinutes,
-    earlyLeaveMinutes,
-    status,
-    shiftName: assignedShiftName
-  };
+  return evaluateAttendanceRecord(rec, employee, shiftsList, companySettings, {
+    respectManualShift: rec?.verificationMethod === 'manual',
+  });
 };
 
 interface AttendanceViewProps {
@@ -309,6 +179,7 @@ interface AttendanceViewProps {
   onBatchUpdateAttendance?: (records: AttendanceRecord[]) => void;
   onClearAttendance?: () => void;
   onAddEmployee?: (employee: Employee) => void;
+  onUpdateEmployee?: (employee: Employee) => void;
   onAddShift: (shift: Shift) => void;
   onUpdateShift?: (shift: Shift) => void;
   onResetShifts?: () => void;
@@ -336,6 +207,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
   onBatchUpdateAttendance,
   onClearAttendance,
   onAddEmployee,
+  onUpdateEmployee,
   onAddShift,
   onUpdateShift,
   onResetShifts,
@@ -353,14 +225,23 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     lastGlobalSync: '',
     matchBy: 'device_user_id',
     autoCreateEmployees: true,
-    debounceMinutes: 3,
+    debounceMinutes: 5,
   },
   onUpdateBiometricSettings,
   onOpenMobilePortal,
 }) => {
-  const [activeSubTab, setActiveSubTab] = useState<'daily' | 'shifts' | 'devices' | 'biometric_logs'>('daily');
+  const [activeSubTab, setActiveSubTab] = useState<
+    'daily' | 'alerts' | 'monthly_summary' | 'shifts' | 'devices' | 'biometric_logs'
+  >('daily');
   const [selectedDate, setSelectedDate] = useState<string>(() => getTodayDateString());
   const [selectedEmployeeId, setSelectedEmployeeId] = useState<string>('');
+  const [summaryMonth, setSummaryMonth] = useState<string>(() => {
+    const today = getTodayDateString();
+    return today.slice(0, 7);
+  });
+  const [alertFilterType, setAlertFilterType] = useState<
+    'all' | 'incomplete' | 'duplicate' | 'inferred' | 'large_ot' | 'shift_mismatch'
+  >('all');
   const [editingRecord, setEditingRecord] = useState<AttendanceRecord | null>(null);
   const [showShiftModal, setShowShiftModal] = useState(false);
   const [showMobileGeofenceModal, setShowMobileGeofenceModal] = useState(false);
@@ -467,7 +348,8 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         employees || [],
         shifts,
         attendance,
-        onAddEmployee
+        onAddEmployee,
+        companySettings
       );
 
       if (onBatchUpdateAttendance) {
@@ -572,7 +454,8 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         employees || [],
         shifts,
         attendance,
-        onAddEmployee
+        onAddEmployee,
+        companySettings
       );
 
       if (onBatchUpdateAttendance) {
@@ -1540,15 +1423,39 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
 
             if (rawId && (checkIn || checkOut)) {
               totalLogsParsed += (checkIn ? 1 : 0) + (checkOut ? 1 : 0);
-              directDailyRecords.push({
-                rawId,
-                extractedName: extractedName || undefined,
-                department: department || undefined,
-                date: dateStr,
-                checkIn: checkIn || '-',
-                checkOut: checkOut || '-',
-                notes: `تم الاستيراد من ${formatDesc} (${fileName})`,
-              });
+              if (checkIn && checkOut) {
+                directDailyRecords.push({
+                  rawId,
+                  extractedName: extractedName || undefined,
+                  department: department || undefined,
+                  date: dateStr,
+                  checkIn,
+                  checkOut,
+                  notes: `تم الاستيراد من ${formatDesc} (${fileName})`,
+                });
+              } else {
+                // Single-sided row (e.g. from in.xls or out.xls): feed into chronological punch pairing so cross-midnight Shift 3 & Friday Shift 2 pair seamlessly!
+                if (!userPunchesMap.has(rawId)) {
+                  userPunchesMap.set(rawId, { punches: [], rawId, extractedName, department });
+                }
+                const pRec = userPunchesMap.get(rawId)!;
+                if (extractedName && !pRec.extractedName) pRec.extractedName = extractedName;
+                if (department && !pRec.department) pRec.department = department;
+                const parsedDt = parseYMDLocal(dateStr);
+                const tVal = checkIn || checkOut;
+                if (parsedDt && tVal) {
+                  const [hh, mm] = tVal.split(':').map(Number);
+                  const dtObj = new Date(parsedDt.y, parsedDt.m - 1, parsedDt.d, hh || 0, mm || 0, 0);
+                  if (!isNaN(dtObj.getTime())) {
+                    pRec.punches.push({
+                      dt: dtObj,
+                      dateStr,
+                      timeStr: tVal,
+                      punchType: checkIn ? 'in' : 'out',
+                    });
+                  }
+                }
+              }
               continue;
             }
           }
@@ -1924,6 +1831,8 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       let mergedIn = hasIncomingIn ? incoming.checkIn : hasExistingIn ? existing.checkIn : '-';
       let mergedOut = hasIncomingOut ? incoming.checkOut : hasExistingOut ? existing.checkOut : '-';
 
+      const dupWindow = resolveAttendanceSettings(companySettings).duplicatePunchWindowMinutes;
+
       // If existing has checkIn only and incoming only provided a single punch in checkIn (no checkOut), pair them chronologically
       if (
         hasExistingIn &&
@@ -1932,63 +1841,58 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         !hasIncomingOut &&
         existing.checkIn !== incoming.checkIn
       ) {
-        const [eH, eM] = existing.checkIn.split(':').map(Number);
-        const [iH, iM] = incoming.checkIn.split(':').map(Number);
-        const eMins = eH * 60 + eM;
-        const iMins = iH * 60 + iM;
-        if (Math.abs(iMins - eMins) >= 20) {
+        const eMins = parseTimeToMinutes(existing.checkIn) ?? 0;
+        const iMins = parseTimeToMinutes(incoming.checkIn) ?? 0;
+        const diff = Math.abs(iMins - eMins);
+        if (diff >= dupWindow) {
           mergedIn = iMins < eMins ? incoming.checkIn : existing.checkIn;
           mergedOut = iMins < eMins ? existing.checkIn : incoming.checkIn;
         }
       }
 
-      // If both existing and incoming have checkIn/checkOut, keep earliest checkIn and latest checkOut if from same import batch
       if (hasExistingIn && hasIncomingIn && existing.checkIn !== incoming.checkIn && hasIncomingOut) {
-        const [eH, eM] = existing.checkIn.split(':').map(Number);
-        const [iH, iM] = incoming.checkIn.split(':').map(Number);
-        mergedIn = eH * 60 + eM <= iH * 60 + iM ? existing.checkIn : incoming.checkIn;
+        const eMins = parseTimeToMinutes(existing.checkIn) ?? 0;
+        const iMins = parseTimeToMinutes(incoming.checkIn) ?? 0;
+        mergedIn = eMins <= iMins ? existing.checkIn : incoming.checkIn;
       }
       if (hasExistingOut && hasIncomingOut && existing.checkOut !== incoming.checkOut) {
-        const [eH, eM] = existing.checkOut.split(':').map(Number);
-        const [iH, iM] = incoming.checkOut.split(':').map(Number);
-        mergedOut = eH * 60 + eM >= iH * 60 + iM ? existing.checkOut : incoming.checkOut;
+        const eMins = parseTimeToMinutes(existing.checkOut) ?? 0;
+        const iMins = parseTimeToMinutes(incoming.checkOut) ?? 0;
+        mergedOut = eMins >= iMins ? existing.checkOut : incoming.checkOut;
       }
 
-      return fixAttendanceRecord(
+      const matchedEmp = matchEmployeeForRecord(
+        incoming.employeeId || existing.employeeId,
+        incoming.employeeName || existing.employeeName,
+        employees || []
+      );
+
+      return evaluateAttendanceRecord(
         {
           ...existing,
           ...incoming,
           checkIn: mergedIn,
           checkOut: mergedOut,
+          duplicatePunchesRemoved:
+            (existing.duplicatePunchesRemoved || 0) + (incoming.duplicatePunchesRemoved || 0),
         },
-        shifts
+        matchedEmp,
+        shifts,
+        companySettings
       );
     };
 
     const batchRecordsMap = new Map<string, AttendanceRecord>();
 
-    // --- STEP 1: Process Direct Daily Records (from Excel/CSV with CheckIn & CheckOut) ---
+    // --- STEP 1: Process Direct Daily Records (from Excel/CSV rows that had BOTH CheckIn & CheckOut) ---
     directDailyRecords.forEach((dRec) => {
       const emp = resolveEmployee(dRec.rawId, dRec.extractedName, dRec.department);
       const dStr = dRec.date;
 
-      let bestShiftName = 'الوردية الصباحية';
-      if (shifts && shifts.length > 0 && dRec.checkIn && dRec.checkIn !== '-') {
-        let bestDiff = Infinity;
-        for (const s of shifts) {
-          const [sH, sM] = s.startTime.split(':').map(Number);
-          const [iH, iM] = dRec.checkIn.split(':').map(Number);
-          const diff = Math.abs(sH * 60 + sM - (iH * 60 + iM));
-          if (diff < bestDiff) {
-            bestDiff = diff;
-            bestShiftName = s.name;
-          }
-        }
-      }
-
       const baseRecord: AttendanceRecord = {
         id: `att-import-${emp.id}-${dStr}`,
         employeeId: emp.id,
+        employeeCode: emp.employeeCode,
         employeeName: emp.name,
         department: dRec.department || emp.department || 'عام',
         date: dStr,
@@ -1997,11 +1901,11 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         delayMinutes: 0,
         earlyLeaveMinutes: 0,
         status: 'present',
-        shiftName: bestShiftName,
+        shiftName: '',
         notes: dRec.notes || `تم الاستيراد (${fileNames.join(', ')})`,
       };
 
-      const updatedRecord = fixAttendanceRecord(baseRecord, shifts);
+      const updatedRecord = evaluateAttendanceRecord(baseRecord, emp, shifts, companySettings);
       const key = `${emp.id}___${dStr}`;
       const prevInBatch = batchRecordsMap.get(key);
       batchRecordsMap.set(
@@ -2010,152 +1914,27 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       );
     });
 
-    // --- STEP 2: Process Punches Map (from DAT, ABT, TXT, or Punch-Log CSV/XLS) ---
+    // --- STEP 2: Process Punches Map via Chronological & Cross-Midnight Engine ---
     userPunchesMap.forEach(({ punches, rawId, extractedName, department }) => {
       const emp = resolveEmployee(rawId, extractedName, department);
       if (punches.length === 0) return;
 
-      // Sort punches chronologically
-      punches.sort((a, b) => a.dt.getTime() - b.dt.getTime());
+      const rawEvents: RawPunchEvent[] = punches.map((p) => ({
+        dtMs: p.dt.getTime(),
+        dateStr: p.dateStr,
+        timeStr: p.timeStr,
+        punchType: p.punchType,
+        sourceNote: `تم استيراد حركات البصمة (${fileNames.join(', ')})`,
+      }));
 
-      // Debounce: ignore rapid consecutive punches for the same employee within 3 minutes
-      const debouncedPunches: {
-        dt: Date;
-        dateStr: string;
-        timeStr: string;
-        punchType?: 'in' | 'out';
-      }[] = [];
-      for (const p of punches) {
-        if (debouncedPunches.length === 0) {
-          debouncedPunches.push(p);
-        } else {
-          const last = debouncedPunches[debouncedPunches.length - 1];
-          const diffMinutes = (p.dt.getTime() - last.dt.getTime()) / (1000 * 60);
-          if (diffMinutes >= 3 || (p.punchType && last.punchType && p.punchType !== last.punchType)) {
-            debouncedPunches.push(p);
-          }
-        }
-      }
+      const pairedRecords = pairEmployeePunches(rawEvents, emp, shifts, companySettings);
 
-      // Group punches by calendar date
-      const dateMap = new Map<
-        string,
-        { dt: Date; dateStr: string; timeStr: string; punchType?: 'in' | 'out' }[]
-      >();
-      for (const p of debouncedPunches) {
-        if (!dateMap.has(p.dateStr)) {
-          dateMap.set(p.dateStr, []);
-        }
-        dateMap.get(p.dateStr)!.push(p);
-      }
-
-      const generatedRecords: AttendanceRecord[] = [];
-      const sortedDates = Array.from(dateMap.keys()).sort();
-
-      for (let dIdx = 0; dIdx < sortedDates.length; dIdx++) {
-        const dStr = sortedDates[dIdx];
-        const dayPunches = dateMap.get(dStr)!;
-
-        if (dayPunches.length >= 2) {
-          const firstPunch = dayPunches[0];
-          const lastPunch = dayPunches[dayPunches.length - 1];
-          const diffHours = (lastPunch.dt.getTime() - firstPunch.dt.getTime()) / (1000 * 60 * 60);
-
-          const checkIn = firstPunch.timeStr;
-          let checkOut = '-';
-
-          if (
-            diffHours >= 0.33 ||
-            (firstPunch.punchType === 'in' && lastPunch.punchType === 'out')
-          ) {
-            checkOut = lastPunch.timeStr;
-          }
-
-          let bestShiftName = 'الوردية الصباحية';
-          if (shifts && shifts.length > 0) {
-            let bestDiff = Infinity;
-            for (const s of shifts) {
-              const [sH, sM] = s.startTime.split(':').map(Number);
-              const [iH, iM] = checkIn.split(':').map(Number);
-              const diff = Math.abs(sH * 60 + sM - (iH * 60 + iM));
-              if (diff < bestDiff) {
-                bestDiff = diff;
-                bestShiftName = s.name;
-              }
-            }
-          }
-
-          generatedRecords.push({
-            id: `att-dat-${emp.id}-${dStr}`,
-            employeeId: emp.id,
-            employeeName: emp.name,
-            department: department || emp.department || 'عام',
-            date: dStr,
-            checkIn,
-            checkOut,
-            delayMinutes: 0,
-            earlyLeaveMinutes: 0,
-            status: 'present',
-            shiftName: bestShiftName,
-            notes: `تم استيراد حركات البصمة (${fileNames.join(', ')})`,
-          });
-        } else if (dayPunches.length === 1) {
-          const singlePunch = dayPunches[0];
-          const singleHour = singlePunch.dt.getHours();
-          let pairedWithPreviousNight = false;
-
-          if (singleHour < 11 && generatedRecords.length > 0) {
-            const prevRec = generatedRecords[generatedRecords.length - 1];
-            if (prevRec.checkOut === '-' && prevRec.checkIn && prevRec.checkIn !== '-') {
-              const prevInHour = parseInt(prevRec.checkIn.split(':')[0], 10);
-              if (prevInHour >= 18 || prevInHour <= 2) {
-                prevRec.checkOut = singlePunch.timeStr;
-                pairedWithPreviousNight = true;
-              }
-            }
-          }
-
-          if (!pairedWithPreviousNight) {
-            let bestShiftName = 'الوردية الصباحية';
-            if (shifts && shifts.length > 0) {
-              let bestDiff = Infinity;
-              for (const s of shifts) {
-                const [sH, sM] = s.startTime.split(':').map(Number);
-                const [iH, iM] = singlePunch.timeStr.split(':').map(Number);
-                const diff = Math.abs(sH * 60 + sM - (iH * 60 + iM));
-                if (diff < bestDiff) {
-                  bestDiff = diff;
-                  bestShiftName = s.name;
-                }
-              }
-            }
-
-            const isExplicitOut = singlePunch.punchType === 'out';
-            generatedRecords.push({
-              id: `att-dat-${emp.id}-${dStr}`,
-              employeeId: emp.id,
-              employeeName: emp.name,
-              department: department || emp.department || 'عام',
-              date: dStr,
-              checkIn: isExplicitOut ? '-' : singlePunch.timeStr,
-              checkOut: isExplicitOut ? singlePunch.timeStr : '-',
-              delayMinutes: 0,
-              earlyLeaveMinutes: 0,
-              status: 'present',
-              shiftName: bestShiftName,
-              notes: `تم استيراد حركات البصمة (${fileNames.join(', ')})`,
-            });
-          }
-        }
-      }
-
-      generatedRecords.forEach((baseRecord) => {
-        const updatedRecord = fixAttendanceRecord(baseRecord, shifts);
+      pairedRecords.forEach((baseRecord) => {
         const key = `${emp.id}___${baseRecord.date}`;
         const prevInBatch = batchRecordsMap.get(key);
         batchRecordsMap.set(
           key,
-          prevInBatch ? mergeAttendancePair(prevInBatch, updatedRecord) : updatedRecord
+          prevInBatch ? mergeAttendancePair(prevInBatch, baseRecord) : baseRecord
         );
       });
     });
@@ -2169,12 +1948,18 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         date: rec.date,
         checkIn: rec.checkIn,
         checkOut: rec.checkOut,
-        status: rec.status === 'late' ? 'متأخر' : 'حاضر (مكتمل)',
+        status:
+          rec.status === 'incomplete'
+            ? 'غير مسجل (تعبئة)'
+            : rec.status === 'late'
+            ? 'متأخر'
+            : rec.status === 'early_leave'
+            ? 'انصراف مبكر'
+            : 'حاضر (مكتمل)',
       });
     });
 
-    // --- STEP 3: Apply All Records to App State & LocalStorage ---
-    // Merge finalRecordsList into existing attendance records without losing valid checkIn/checkOut
+    // --- STEP 3: Apply All Records to App State & LocalStorage (including sequential cross-midnight checkout pairing) ---
     const attendanceMap = new Map<string, AttendanceRecord>();
     (attendance || []).forEach((r) => {
       const key = `${r.employeeId || r.employeeName}___${r.date}`;
@@ -2182,7 +1967,41 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     });
 
     finalRecordsList.forEach((r) => {
-      const key = `${r.employeeId || r.employeeName}___${r.date}`;
+      const empKeyPrefix = r.employeeId || r.employeeName;
+      const key = `${empKeyPrefix}___${r.date}`;
+
+      // Check if incoming is an orphan morning checkout (checkIn === '-', checkOut in morning <= 13:30)
+      // that belongs to an open night shift from the previous calendar day!
+      const outMins = parseTimeToMinutes(r.checkOut);
+      if (r.checkIn === '-' && outMins !== null && outMins <= 13 * 60 + 30) {
+        const prevDateStr = addDaysYMD(r.date, -1);
+        const prevKey = `${empKeyPrefix}___${prevDateStr}`;
+        const prevRec = attendanceMap.get(prevKey);
+        if (prevRec && prevRec.checkIn && prevRec.checkIn !== '-' && (!prevRec.checkOut || prevRec.checkOut === '-')) {
+          const prevInMins = parseTimeToMinutes(prevRec.checkIn) ?? 0;
+          if (prevInMins >= 18 * 60 || prevInMins <= 2 * 60) {
+            const matchedEmp = matchEmployeeForRecord(prevRec.employeeId, prevRec.employeeName, employees || []);
+            attendanceMap.set(
+              prevKey,
+              evaluateAttendanceRecord(
+                {
+                  ...prevRec,
+                  checkOut: r.checkOut,
+                  crossMidnight: true,
+                  notes: prevRec.notes
+                    ? `${prevRec.notes} | تم ربط خروج الصباح (${r.checkOut})`
+                    : `تم ربط خروج الصباح (${r.checkOut})`,
+                },
+                matchedEmp,
+                shifts,
+                companySettings
+              )
+            );
+            return; // Consumed by previous night! Do not create orphan next-day row.
+          }
+        }
+      }
+
       const existing = attendanceMap.get(key);
       if (existing) {
         attendanceMap.set(key, mergeAttendancePair(existing, r));
@@ -2191,7 +2010,12 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       }
     });
 
-    const allMerged = Array.from(attendanceMap.values());
+    const allMerged = evaluateAllAttendanceRecords(
+      Array.from(attendanceMap.values()),
+      employees || [],
+      shifts,
+      companySettings
+    );
 
     // Direct persistent save
     try {
@@ -2240,15 +2064,17 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       triggerNotification('ممتاز! لا توجد حالياً أي سجلات حضور تنقصها أوقات الانصراف.');
       return;
     }
-    // Pre-fill suggested shift check-out for review/editing
     const prepared = missing.map((rec) => {
-      const fixed = fixAttendanceRecord(rec, shifts);
-      const matchedShift = shifts.find(
-        (s) => s.name === fixed.shiftName || s.id === fixed.shiftName
-      ) || shifts[0];
+      const emp = matchEmployeeForRecord(rec.employeeId, rec.employeeName, employees || []);
+      const fixed = evaluateAttendanceRecord(rec, emp, shifts, companySettings);
+      const matchedShift =
+        shifts.find((s) => s.id === fixed.shiftId || s.name === fixed.shiftName) || shifts[0];
       return {
         ...fixed,
-        checkOut: fixed.checkOut && fixed.checkOut !== '-' ? fixed.checkOut : (matchedShift?.endTime || '16:00'),
+        checkOut:
+          fixed.checkOut && fixed.checkOut !== '-'
+            ? fixed.checkOut
+            : matchedShift?.endTime || '16:00',
       };
     });
     setMissingCheckoutRows(prepared);
@@ -2264,93 +2090,149 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       return;
     }
 
-    // Step 1: Group existing records by (employeeId/name + date) to merge split check-in/check-outs or rapid duplicates
-    const grouped = new Map<string, AttendanceRecord[]>();
-    for (const rec of attendance) {
-      const key = `${rec.employeeId || rec.employeeName}___${rec.date}`;
-      if (!grouped.has(key)) {
-        grouped.set(key, []);
-      }
-      grouped.get(key)!.push(rec);
-    }
+    const exemptStatuses = new Set<AttendanceStatus>([
+      'absent',
+      'leave',
+      'sick_leave',
+      'casual_leave',
+      'annual_leave',
+      'work_injury',
+      'mission',
+    ]);
 
     const repairedRecords: AttendanceRecord[] = [];
-    let mergedCount = 0;
+    const empRecordGroups = new Map<string, AttendanceRecord[]>();
+
+    for (const rec of attendance) {
+      const matchedEmp = matchEmployeeForRecord(rec.employeeId, rec.employeeName, employees || []);
+      const groupKey = matchedEmp?.id || rec.employeeId || rec.employeeName;
+      if (!empRecordGroups.has(groupKey)) empRecordGroups.set(groupKey, []);
+      empRecordGroups.get(groupKey)!.push(rec);
+    }
+
+    let beforeCount = attendance.length;
     let autofilledCount = 0;
 
-    grouped.forEach((recordsList) => {
-      if (recordsList.length > 1) {
-        mergedCount += (recordsList.length - 1);
+    empRecordGroups.forEach((recs) => {
+      const matchedEmp = matchEmployeeForRecord(recs[0].employeeId, recs[0].employeeName, employees || []);
+      const empObj: Employee = matchedEmp || {
+        id: recs[0].employeeId,
+        employeeCode: recs[0].employeeCode || recs[0].employeeId,
+        name: recs[0].employeeName,
+        position: 'موظف',
+        department: recs[0].department || 'عام',
+        email: '',
+        phone: '',
+        avatar: '',
+        baseSalary: 0,
+        housingAllowance: 0,
+        transportAllowance: 0,
+        otherAllowances: 0,
+        gosiInsurance: 0,
+        iqamaOrIdNumber: '',
+        iqamaExpiryDate: '',
+        contractType: 'مصري',
+        contractExpiryDate: '',
+        joinDate: recs[0].date,
+        status: 'active',
+        bankAccount: '',
+        bankName: '',
+      };
 
-        // Collect all distinct valid times
-        const times: string[] = [];
-        recordsList.forEach((r) => {
-          if (r.checkIn && r.checkIn !== '-') times.push(r.checkIn);
-          if (r.checkOut && r.checkOut !== '-') times.push(r.checkOut);
-        });
+      const rawPunches: RawPunchEvent[] = [];
+      for (const r of recs) {
+        if (r.status && exemptStatuses.has(r.status)) {
+          repairedRecords.push(evaluateAttendanceRecord(r, matchedEmp, shifts, companySettings));
+          continue;
+        }
+        const parsedDate = parseYMDLocal(r.date);
+        if (!parsedDate) {
+          repairedRecords.push(evaluateAttendanceRecord(r, matchedEmp, shifts, companySettings));
+          continue;
+        }
+        const inMins = parseTimeToMinutes(r.checkIn);
+        const outMins = parseTimeToMinutes(r.checkOut);
+        if (inMins !== null) {
+          const dtMs = parsedDate.utcMs + inMins * 60000;
+          rawPunches.push({
+            dtMs,
+            dateStr: r.date,
+            timeStr: r.checkIn,
+            punchType: outMins !== null ? 'in' : undefined,
+            sourceNote: r.notes,
+          });
+        }
+        if (outMins !== null) {
+          const outDate = inMins !== null && outMins < inMins ? addDaysYMD(r.date, 1) : r.date;
+          const outParsed = parseYMDLocal(outDate);
+          if (outParsed) {
+            rawPunches.push({
+              dtMs: outParsed.utcMs + outMins * 60000,
+              dateStr: outDate,
+              timeStr: r.checkOut,
+              punchType: 'out',
+              sourceNote: r.notes,
+            });
+          }
+        }
+      }
 
-        times.sort();
-
-        const baseRec = recordsList[0];
-        let bestIn = times.length > 0 ? times[0] : (baseRec.checkIn || '08:00');
-        let bestOut = times.length > 1 ? times[times.length - 1] : (baseRec.checkOut || '-');
-
-        if (bestOut === bestIn) {
-          bestOut = '-';
+      const paired = pairEmployeePunches(rawPunches, empObj, shifts, companySettings);
+      paired.forEach((pRec) => {
+        const hasMissingOut = !pRec.checkOut || pRec.checkOut === '-' || pRec.checkOut.trim() === '';
+        if (!hasMissingOut || mode === 'merge_only') {
+          repairedRecords.push(pRec);
+          return;
         }
 
-        const mergedRec: AttendanceRecord = {
-          ...baseRec,
-          checkIn: bestIn,
-          checkOut: bestOut,
-          notes: recordsList.map((r) => r.notes).filter(Boolean).join(' | ') || baseRec.notes,
-        };
-
-        repairedRecords.push(mergedRec);
-      } else {
-        repairedRecords.push({ ...recordsList[0] });
-      }
+        if (mode === 'merge_and_autofill' || mode === 'autofill_shifts') {
+          autofilledCount++;
+          const matchedShift =
+            shifts.find((s) => s.id === pRec.shiftId || s.name === pRec.shiftName) || shifts[0];
+          const shiftEndTime = matchedShift ? matchedShift.endTime : '16:00';
+          repairedRecords.push(
+            evaluateAttendanceRecord(
+              {
+                ...pRec,
+                checkOut: shiftEndTime,
+                notes: pRec.notes
+                  ? `${pRec.notes} (انصراف الوردية)`
+                  : 'تم تعيين وقت انصراف نهاية الوردية',
+              },
+              matchedEmp,
+              shifts,
+              companySettings
+            )
+          );
+        } else if (mode === 'custom_time' && customTime) {
+          autofilledCount++;
+          repairedRecords.push(
+            evaluateAttendanceRecord(
+              {
+                ...pRec,
+                checkOut: customTime,
+                notes: pRec.notes
+                  ? `${pRec.notes} (انصراف ${customTime})`
+                  : `تم تعيين وقت الانصراف ${customTime}`,
+              },
+              matchedEmp,
+              shifts,
+              companySettings
+            )
+          );
+        }
+      });
     });
 
-    // Step 2: Auto-fill remaining missing checkouts if requested
-    const finalRecords = repairedRecords.map((rec) => {
-      const hasMissingOut = !rec.checkOut || rec.checkOut === '-' || rec.checkOut.trim() === '';
-      if (!hasMissingOut) {
-        return fixAttendanceRecord(rec, shifts);
-      }
+    const finalRecords = evaluateAllAttendanceRecords(
+      repairedRecords,
+      employees || [],
+      shifts,
+      companySettings
+    );
 
-      if (mode === 'merge_and_autofill' || mode === 'autofill_shifts') {
-        autofilledCount++;
-        const fixedTemp = fixAttendanceRecord(rec, shifts);
-        const matchedShift = shifts.find(
-          (s) => s.name === fixedTemp.shiftName || s.id === fixedTemp.shiftName
-        ) || shifts[0];
-        const shiftEndTime = matchedShift ? matchedShift.endTime : '16:00';
+    const mergedCount = Math.max(0, beforeCount - finalRecords.length);
 
-        return fixAttendanceRecord(
-          {
-            ...rec,
-            checkOut: shiftEndTime,
-            notes: rec.notes ? `${rec.notes} (انصراف الوردية)` : 'تم تعيين وقت انصراف نهاية الوردية',
-          },
-          shifts
-        );
-      } else if (mode === 'custom_time' && customTime) {
-        autofilledCount++;
-        return fixAttendanceRecord(
-          {
-            ...rec,
-            checkOut: customTime,
-            notes: rec.notes ? `${rec.notes} (انصراف ${customTime})` : `تم تعيين وقت الانصراف ${customTime}`,
-          },
-          shifts
-        );
-      }
-
-      return fixAttendanceRecord(rec, shifts);
-    });
-
-    // Step 3: Commit updates
     if (onBatchUpdateAttendance) {
       onBatchUpdateAttendance(finalRecords);
     } else {
@@ -2360,10 +2242,10 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     setShowMissingCheckoutsModal(false);
 
     if (mode === 'merge_only') {
-      triggerNotification(`تم بنجاح دمج وتطهير ${mergedCount} سجلات وبصمات مكررة لنفس اليوم.`);
+      triggerNotification(`تم بنجاح إقران ودمج ${mergedCount} سجلات وبصمات متداخلة أو عابرة لمنتصف الليل.`);
     } else {
       triggerNotification(
-        `تمت المعالجة بنجاح! تم دمج ${mergedCount} سجلات مكررة وتعبئة أوقات الانصراف لـ ${autofilledCount} سجلاً.`
+        `تمت المعالجة بنجاح! تم إقران ${mergedCount} سجلات وتعبئة أوقات الانصراف لـ ${autofilledCount} سجلاً.`
       );
     }
   };
@@ -2377,22 +2259,29 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
 
     const missingMap = new Map<string, AttendanceRecord>();
     missingCheckoutRows.forEach((r) => {
-      missingMap.set(r.id || `${r.employeeId}-${r.date}`, fixAttendanceRecord(r, shifts));
+      const emp = matchEmployeeForRecord(r.employeeId, r.employeeName, employees || []);
+      missingMap.set(
+        r.id || `${r.employeeId}-${r.date}`,
+        evaluateAttendanceRecord(r, emp, shifts, companySettings)
+      );
     });
 
-    const updatedAll = attendance.map((rec) => {
-      const key = rec.id || `${rec.employeeId}-${rec.date}`;
-      if (missingMap.has(key)) {
-        return missingMap.get(key)!;
-      }
-      return fixAttendanceRecord(rec, shifts);
-    });
+    const updatedAll = evaluateAllAttendanceRecords(
+      attendance.map((rec) => {
+        const key = rec.id || `${rec.employeeId}-${rec.date}`;
+        return missingMap.has(key) ? missingMap.get(key)! : rec;
+      }),
+      employees || [],
+      shifts,
+      companySettings
+    );
 
     if (onBatchUpdateAttendance) {
       onBatchUpdateAttendance(updatedAll);
     } else {
       missingCheckoutRows.forEach((r) => {
-        onUpdateAttendanceRecord(fixAttendanceRecord(r, shifts));
+        const emp = matchEmployeeForRecord(r.employeeId, r.employeeName, employees || []);
+        onUpdateAttendanceRecord(evaluateAttendanceRecord(r, emp, shifts, companySettings));
       });
     }
 
@@ -2403,13 +2292,24 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
   const handleBatchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     setShowBatchModal(false);
-    triggerNotification('تم تسجيل الحضور الجماعي لجميع الموظفين المحددين في وردية الصباح بنجاح.');
+    triggerNotification('تم تسجيل الحضور الجماعي لجميع الموظفين المحددين بنجاح.');
   };
 
   const handleSaveRecord = (e: React.FormEvent) => {
     e.preventDefault();
     if (editingRecord) {
-      const fixed = fixAttendanceRecord(editingRecord, shifts);
+      const emp = matchEmployeeForRecord(
+        editingRecord.employeeId,
+        editingRecord.employeeName,
+        employees || []
+      );
+      const fixed = evaluateAttendanceRecord(
+        editingRecord,
+        emp,
+        shifts,
+        companySettings,
+        { respectManualShift: editingRecord.verificationMethod === 'manual' }
+      );
       onUpdateAttendanceRecord(fixed);
       setEditingRecord(null);
       triggerNotification(`تم تحديث سجل حضور الموظف ${fixed.employeeName}`);
@@ -2425,9 +2325,9 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       type: (newShift.type as any) || 'morning',
       startTime: newShift.startTime || '08:00',
       endTime: newShift.endTime || '16:00',
-      gracePeriodMinutes: Number(newShift.gracePeriodMinutes) || 15,
+      gracePeriodMinutes: Number(newShift.gracePeriodMinutes) || 30,
       workingHours: Number(newShift.workingHours) || 8,
-      activeDays: newShift.activeDays || ['الأحد', 'الإثنين', 'الثلاثاء'],
+      activeDays: newShift.activeDays || ['السبت', 'الأحد', 'الإثنين', 'الثلاثاء', 'الأربعاء', 'الخميس'],
     };
     onAddShift(created);
     setShowShiftModal(false);
@@ -2447,9 +2347,17 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
 
   const handleSaveBatchAttendance = (e: React.FormEvent) => {
     e.preventDefault();
-    batchAttendanceData.forEach((rec) => {
-      onUpdateAttendanceRecord(fixAttendanceRecord(rec, shifts));
-    });
+    const evaluatedBatch = evaluateAllAttendanceRecords(
+      batchAttendanceData,
+      employees || [],
+      shifts,
+      companySettings
+    );
+    if (onBatchUpdateAttendance) {
+      onBatchUpdateAttendance(evaluatedBatch);
+    } else {
+      evaluatedBatch.forEach((rec) => onUpdateAttendanceRecord(rec));
+    }
     setShowBatchAttendanceEditModal(false);
     triggerNotification(`تم تحديث وحفظ كافة التعديلات على جدول الحضور اليومي بنجاح!`);
   };
@@ -2461,6 +2369,8 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         return { label: 'حاضر (في الوقت)', color: 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300' };
       case 'late':
         return { label: 'متأخر', color: 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300' };
+      case 'incomplete':
+        return { label: 'غير مسجل (تعبئة)', color: 'bg-orange-100 text-orange-800 dark:bg-orange-950 dark:text-orange-300' };
       case 'absent':
         return { label: 'غائب', color: 'bg-red-100 text-red-800 dark:bg-red-950 dark:text-red-300' };
       case 'leave':
@@ -2482,61 +2392,205 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     }
   };
 
+  const evaluatedAllAttendance = useMemo(() => {
+    const evaluated = evaluateAllAttendanceRecords(
+      attendance,
+      employees || [],
+      shifts,
+      companySettings
+    );
+    return evaluated.map((rec) => {
+      const emp = matchEmployeeForRecord(rec.employeeId, rec.employeeName, employees || []);
+      return {
+        ...rec,
+        department: emp?.department || rec.department || 'عام',
+        employeeCode: emp?.employeeCode || rec.employeeCode || '-',
+      };
+    });
+  }, [attendance, employees, shifts, companySettings]);
+
   const missingCheckoutsTotalCount = useMemo(() => {
-    return attendance.filter((a) => !a.checkOut || a.checkOut === '-' || a.checkOut.trim() === '').length;
-  }, [attendance]);
+    return evaluatedAllAttendance.filter(
+      (a) =>
+        a.status === 'incomplete' ||
+        !a.checkOut ||
+        a.checkOut === '-' ||
+        a.checkOut.trim() === '' ||
+        !a.checkIn ||
+        a.checkIn === '-'
+    ).length;
+  }, [evaluatedAllAttendance]);
+
+  const reviewAlertRecords = useMemo(() => {
+    return evaluatedAllAttendance.filter((r) => r.needsReview);
+  }, [evaluatedAllAttendance]);
+
+  const filteredReviewAlerts = useMemo(() => {
+    return reviewAlertRecords.filter((r) => {
+      const notesJoined = (r.reviewReasons || []).join(' ');
+      if (alertFilterType === 'incomplete') {
+        return r.status === 'incomplete' || notesJoined.includes('نقص بصمة') || notesJoined.includes('بدون بصمة');
+      }
+      if (alertFilterType === 'duplicate') {
+        return (r.duplicatePunchesRemoved || 0) > 0 || notesJoined.includes('تعدد بصمات');
+      }
+      if (alertFilterType === 'inferred') {
+        return Boolean(r.isInferredShift) || notesJoined.includes('مستنتجة');
+      }
+      if (alertFilterType === 'large_ot') {
+        return (r.pendingLargeOvertimeHours || 0) > 0 || notesJoined.includes('إضافي كبير');
+      }
+      if (alertFilterType === 'shift_mismatch') {
+        return notesJoined.includes('غير متوقعة') || notesJoined.includes('الوردية 3');
+      }
+      return true;
+    });
+  }, [reviewAlertRecords, alertFilterType]);
+
+  const monthlySummaries = useMemo(() => {
+    return buildMonthlyEmployeeSummaries(
+      evaluatedAllAttendance,
+      employees || [],
+      shifts,
+      companySettings,
+      summaryMonth || undefined
+    );
+  }, [evaluatedAllAttendance, employees, shifts, companySettings, summaryMonth]);
 
   const displayedAttendance = useMemo(() => {
-    let list = !selectedDate ? attendance : attendance.filter((a) => a.date === selectedDate);
+    let list = !selectedDate
+      ? evaluatedAllAttendance
+      : evaluatedAllAttendance.filter((a) => a.date === selectedDate);
+
     if (selectedEmployeeId) {
-      list = list.filter((a) => a.employeeId === selectedEmployeeId);
-    }
-    if (filterOnlyMissingCheckouts) {
-      list = list.filter((a) => !a.checkOut || a.checkOut === '-' || a.checkOut.trim() === '');
-    }
-    const fixed = list.map((rec) => {
-      const fixedRec = fixAttendanceRecord(rec, shifts);
-      if (employees) {
-        const emp = employees.find(e => e.id === fixedRec.employeeId || e.employeeCode === fixedRec.employeeId?.replace('emp-dat-', ''));
-        if (emp && emp.department) {
-          fixedRec.department = emp.department;
+      const selEmp = (employees || []).find((e) => e.id === selectedEmployeeId);
+      list = list.filter((a) => {
+        if (a.employeeId === selectedEmployeeId) return true;
+        if (selEmp) {
+          const matched = matchEmployeeForRecord(a.employeeId, a.employeeName, [selEmp]);
+          return Boolean(matched);
         }
-      }
-      return fixedRec;
-    });
+        return false;
+      });
+    }
+
+    if (filterOnlyMissingCheckouts) {
+      list = list.filter(
+        (a) =>
+          a.status === 'incomplete' ||
+          !a.checkOut ||
+          a.checkOut === '-' ||
+          a.checkOut.trim() === '' ||
+          !a.checkIn ||
+          a.checkIn === '-'
+      );
+    }
+
     if (searchTerm && searchTerm.trim()) {
       const q = searchTerm.trim().toLowerCase();
-      return fixed.filter(
+      return list.filter(
         (a) =>
           a.employeeName.toLowerCase().includes(q) ||
+          (a.employeeCode && a.employeeCode.toLowerCase().includes(q)) ||
           a.department.toLowerCase().includes(q) ||
           (a.shiftName && a.shiftName.toLowerCase().includes(q)) ||
+          (a.dayNameAr && a.dayNameAr.toLowerCase().includes(q)) ||
           a.date.includes(q)
       );
     }
-    return fixed;
-  }, [attendance, selectedDate, selectedEmployeeId, filterOnlyMissingCheckouts, searchTerm, shifts, employees]);
+    return list;
+  }, [
+    evaluatedAllAttendance,
+    selectedDate,
+    selectedEmployeeId,
+    filterOnlyMissingCheckouts,
+    searchTerm,
+    employees,
+  ]);
 
   const totalDelaysMinutes = displayedAttendance.reduce((sum, a) => sum + (a.delayMinutes || 0), 0);
 
+  const handleApproveLargeOvertime = (rec: AttendanceRecord) => {
+    const emp = matchEmployeeForRecord(rec.employeeId, rec.employeeName, employees || []);
+    const updated = evaluateAttendanceRecord(
+      { ...rec, approvedLargeOvertime: true },
+      emp,
+      shifts,
+      companySettings,
+      { respectManualShift: rec.verificationMethod === 'manual' }
+    );
+    onUpdateAttendanceRecord(updated);
+    triggerNotification(`تم اعتماد الإضافي الكبير للموظف ${updated.employeeName} بتاريخ ${updated.date}.`);
+  };
+
+  const handlePinAnchorShift = (rec: AttendanceRecord) => {
+    if (!onUpdateEmployee) return;
+    const emp = matchEmployeeForRecord(rec.employeeId, rec.employeeName, employees || []);
+    if (!emp) {
+      triggerNotification('تعذر العثور على ملف الموظف لتثبيت الوردية المرجعية.');
+      return;
+    }
+    const shiftNum: 1 | 2 | 3 =
+      rec.shiftNumber === 2 ? 2 : rec.shiftNumber === 3 ? 3 : 1;
+    const anchorSat = rec.date ? getSaturdayWeekStartYMD(rec.date) : (companySettings?.defaultAnchorWeekDate || '2026-01-03');
+    onUpdateEmployee({
+      ...emp,
+      anchorShiftNumber: shiftNum,
+      anchorWeekDate: anchorSat,
+    });
+    triggerNotification(`تم تثبيت الوردية ${shiftNum} كمرجع للتدوير الأسبوعي للموظف ${emp.name} بدءاً من ${anchorSat}.`);
+  };
+
   const handleExportExcel = () => {
     const dataToExport = displayedAttendance.map((rec) => ({
-      'اسم الموظف': rec.employeeName,
-      'القسم': rec.department,
+      'الاسم': formatEmployeeDisplayName(rec.employeeName, rec.employeeId, employees),
+      'الكود': rec.employeeCode || '-',
       'التاريخ': rec.date,
-      'وقت الحضور': rec.checkIn,
-      'وقت الانصراف': rec.checkOut,
-      'التأخير (دقائق)': rec.delayMinutes,
-      'الخروج المبكر (دقائق)': rec.earlyLeaveMinutes,
+      'اليوم': rec.dayNameAr || getArabicDayName(rec.date),
+      'الوردية': rec.shiftName || '-',
+      'وقت الدخول': rec.checkIn || '-',
+      'وقت الخروج': rec.checkOut || '-',
+      'دقائق التأخير': rec.delayMinutes || 0,
+      'دقائق الانصراف المبكر': rec.earlyLeaveMinutes || 0,
+      'ساعات العمل الفعلية': rec.actualWorkedHours || 0,
+      'خصم نصف يوم': rec.halfDayDeduction ? `نعم (${rec.halfDayReason || ''})` : 'لا',
+      'ساعات الإضافي': rec.regularOvertimeHours || 0,
+      'ساعات إضافي الجمعة': rec.fridayOvertimeHours || 0,
       'الحالة': getStatusBadge(rec.status).label,
-      'ملاحظات': rec.notes || '-',
+      'ملاحظات المراجعة': rec.reviewNotes || rec.notes || '-',
     }));
 
     const ws = XLSX.utils.json_to_sheet(dataToExport);
     const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, 'سجلات الحضور');
+    XLSX.utils.book_append_sheet(wb, ws, 'كشف الحضور المفصل');
     XLSX.writeFile(wb, `Attendance_Export_${selectedDate || 'All'}.xlsx`);
-    triggerNotification('تم تصدير سجلات الحضور بنجاح.');
+    triggerNotification('تم تصدير كشف الحضور المفصل (15 عموداً) بصيغة Excel بنجاح.');
+  };
+
+  const handleExportMonthlySummaryExcel = () => {
+    const rows = monthlySummaries.map((s) => ({
+      'الاسم': s.employeeName,
+      'الكود': s.employeeCode,
+      'القسم': s.department,
+      'الشهر': s.month,
+      'أيام الحضور': s.attendedDays,
+      'أيام تحتاج تعبئة': s.incompleteDays,
+      'أيام الغياب': s.absentDays,
+      'خصومات نصف يوم': s.halfDaysCount,
+      'إجمالي التأخير (دقائق)': s.totalDelayMinutes,
+      'إجمالي الانصراف المبكر (دقائق)': s.totalEarlyLeaveMinutes,
+      'إجمالي ساعات العمل الفعلية': s.totalActualWorkedHours,
+      'إجمالي الإضافي العادي (ساعات)': s.totalRegularOvertimeHours,
+      'إضافي النهار (ساعات)': s.totalDayOvertimeHours,
+      'إضافي الليل (ساعات)': s.totalNightOvertimeHours,
+      'إضافي الجمعة (ساعات)': s.totalFridayOvertimeHours,
+      'تنبيهات المراجعة': s.reviewAlertsCount,
+    }));
+    const ws = XLSX.utils.json_to_sheet(rows);
+    const wb = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(wb, ws, 'الملخص الشهري');
+    XLSX.writeFile(wb, `Attendance_Monthly_Summary_${summaryMonth || 'All'}.xlsx`);
+    triggerNotification('تم تصدير الملخص الشهري للموظفين بصيغة Excel بنجاح.');
   };
 
   return (
@@ -2563,6 +2617,39 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
             }`}
           >
             جدول الحضور اليومي
+          </button>
+          <button
+            onClick={() => setActiveSubTab('alerts')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shrink-0 ${
+              activeSubTab === 'alerts'
+                ? 'bg-amber-600 text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <AlertTriangle className="w-4 h-4 text-amber-400" />
+            <span>تنبيهات المراجعة</span>
+            {reviewAlertRecords.length > 0 && (
+              <span
+                className={`px-1.5 py-0.2 text-[10px] font-mono font-bold rounded-full ${
+                  activeSubTab === 'alerts'
+                    ? 'bg-amber-800 text-white'
+                    : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                }`}
+              >
+                {reviewAlertRecords.length}
+              </span>
+            )}
+          </button>
+          <button
+            onClick={() => setActiveSubTab('monthly_summary')}
+            className={`px-4 py-2 rounded-xl text-xs font-bold transition-all flex items-center gap-1.5 shrink-0 ${
+              activeSubTab === 'monthly_summary'
+                ? 'bg-emerald-600 text-white shadow-sm'
+                : 'text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white'
+            }`}
+          >
+            <BarChart3 className="w-4 h-4 text-emerald-400" />
+            <span>الملخص الشهري للموظفين</span>
           </button>
           <button
             onClick={() => setActiveSubTab('devices')}
@@ -2836,7 +2923,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                   <option value="">جميع الموظفين</option>
                   {employees?.map((emp) => (
                     <option key={emp.id} value={emp.id}>
-                      {formatEmployeeDisplayName(emp.name, emp.employeeId, emp.code)}
+                      {formatEmployeeDisplayName(emp.name, emp.employeeCode || emp.id, employees)}
                     </option>
                   ))}
                 </select>
@@ -2876,63 +2963,81 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
             </div>
           </div>
 
-          {/* Attendance Log Table */}
+          {/* Attendance Log Table (15 Required Columns) */}
           <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-xs">
-            <table className="w-full text-right text-xs">
-              <thead className="bg-white dark:bg-slate-900/80 text-slate-500 dark:text-slate-400 font-bold border-b border-slate-200 dark:border-slate-700">
+            <table className="w-full text-right text-[11px] whitespace-nowrap">
+              <thead className="bg-slate-50 dark:bg-slate-900/80 text-slate-600 dark:text-slate-300 font-bold border-b border-slate-200 dark:border-slate-700">
                 <tr>
-                  <th className="p-3.5">اسم الموظف</th>
-                  <th className="p-3.5">القسم</th>
-                  <th className="p-3.5">وقت الحضور</th>
-                  <th className="p-3.5">وقت الانصراف</th>
-                  <th className="p-3.5">التأخير (دقائق)</th>
-                  <th className="p-3.5">الحالة</th>
-                  <th className="p-3.5 text-center">تعديل</th>
+                  <th className="p-3">الاسم</th>
+                  <th className="p-3">الكود</th>
+                  <th className="p-3">التاريخ</th>
+                  <th className="p-3">اليوم</th>
+                  <th className="p-3">الوردية</th>
+                  <th className="p-3">وقت الدخول</th>
+                  <th className="p-3">وقت الخروج</th>
+                  <th className="p-3 text-center">دقائق التأخير</th>
+                  <th className="p-3 text-center">الانصراف المبكر</th>
+                  <th className="p-3 text-center">ساعات العمل الفعلية</th>
+                  <th className="p-3 text-center">خصم نصف يوم</th>
+                  <th className="p-3 text-center">ساعات الإضافي</th>
+                  <th className="p-3 text-center">ساعات إضافي الجمعة</th>
+                  <th className="p-3 text-center">الحالة</th>
+                  <th className="p-3">ملاحظات المراجعة</th>
+                  <th className="p-3 text-center">تعديل</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-100 dark:divide-slate-700/60">
                 {displayedAttendance.length > 0 ? (
                   displayedAttendance.map((rec, idx) => {
                     const badge = getStatusBadge(rec.status);
+                    const isMissingIn = !rec.checkIn || rec.checkIn === '-' || rec.checkIn.trim() === '';
                     const isMissingOut = !rec.checkOut || rec.checkOut === '-' || rec.checkOut.trim() === '';
 
                     return (
-                      <tr key={`att-log-${rec.id}-${idx}`} className="hover:bg-white/80 dark:hover:bg-slate-700/40 transition-colors">
-                        <td className="p-3.5 font-bold text-slate-800 dark:text-slate-100">
+                      <tr
+                        key={`att-log-${rec.id}-${idx}`}
+                        className={`hover:bg-slate-50/80 dark:hover:bg-slate-700/40 transition-colors ${
+                          rec.needsReview ? 'bg-amber-50/30 dark:bg-amber-950/10' : ''
+                        }`}
+                      >
+                        <td className="p-3 font-bold text-slate-800 dark:text-slate-100">
                           {formatEmployeeDisplayName(rec.employeeName, rec.employeeId, employees)}
                         </td>
-                        <td className="p-3.5 text-slate-500">{rec.department}</td>
-                        <td className="p-3.5 font-bold">
-                          <div className="flex items-center gap-1.5">
-                            <span className="text-emerald-600 font-mono font-bold">{rec.checkIn}</span>
-                            {rec.verificationMethod === 'gps_mobile' && (
+                        <td className="p-3 font-mono text-slate-500">{rec.employeeCode || '-'}</td>
+                        <td className="p-3 font-mono text-slate-600 dark:text-slate-300">{rec.date}</td>
+                        <td className="p-3 font-bold text-slate-700 dark:text-slate-300">
+                          {rec.dayNameAr || getArabicDayName(rec.date)}
+                        </td>
+                        <td className="p-3">
+                          <div className="flex items-center gap-1">
+                            <span className="font-bold text-slate-700 dark:text-slate-200">
+                              {rec.shiftName || '-'}
+                            </span>
+                            {rec.isInferredShift && (
                               <span
-                                className="px-1.5 py-0.5 rounded bg-purple-50 dark:bg-purple-950 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800 text-[9px] font-bold flex items-center gap-0.5"
-                                title={`تسجيل GPS موبايل: ${rec.userLat ? `${rec.userLat.toFixed(4)}, ${rec.userLng?.toFixed(4)}` : ''} ${rec.distanceMeters ? `(بعد ${Math.round(rec.distanceMeters)}م)` : ''}`}
+                                className="px-1.5 py-0.5 rounded bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 text-[9px] font-bold"
+                                title="وردية مستنتجة لعدم وجود وردية مرجعية مسجلة"
                               >
-                                <MapPin className="w-2.5 h-2.5 text-purple-600" />
-                                <span>GPS</span>
+                                مستنتجة
                               </span>
                             )}
                           </div>
                         </td>
-                        <td className="p-3.5 font-bold">
-                          {isMissingOut ? (
+                        <td className="p-3 font-bold">
+                          {isMissingIn ? (
                             <button
                               onClick={() => setEditingRecord(rec)}
-                              className="px-2 py-0.5 rounded-lg bg-amber-100/90 dark:bg-amber-950 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800 text-[11px] font-bold hover:bg-amber-200 transition-colors cursor-pointer flex items-center gap-1"
-                              title="انقر لتسجيل وقت الانصراف لهذا السجل"
+                              className="px-2 py-0.5 rounded-lg bg-amber-100/90 dark:bg-amber-950 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800 text-[10px] font-bold hover:bg-amber-200 transition-colors cursor-pointer"
                             >
-                              <AlertCircle className="w-3 h-3 text-amber-600" />
-                              <span>غير مسجل (تعبئة)</span>
+                              غير مسجل (تعبئة)
                             </button>
                           ) : (
-                            <div className="flex items-center gap-1.5">
-                              <span className="text-blue-600 font-mono font-bold">{rec.checkOut}</span>
-                              {rec.verificationMethod === 'gps_mobile' && rec.checkOut !== '-' && (
+                            <div className="flex items-center gap-1">
+                              <span className="text-emerald-600 font-mono font-bold">{rec.checkIn}</span>
+                              {rec.verificationMethod === 'gps_mobile' && (
                                 <span
-                                  className="px-1.5 py-0.5 rounded bg-purple-50 dark:bg-purple-950 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800 text-[9px] font-bold flex items-center gap-0.5"
-                                  title="انصراف عبر الـ GPS"
+                                  className="px-1 py-0.5 rounded bg-purple-50 dark:bg-purple-950 text-purple-700 dark:text-purple-300 border border-purple-200 dark:border-purple-800 text-[9px] font-bold flex items-center gap-0.5"
+                                  title="GPS"
                                 >
                                   <MapPin className="w-2.5 h-2.5 text-purple-600" />
                                   <span>GPS</span>
@@ -2941,22 +3046,77 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                             </div>
                           )}
                         </td>
-                        <td className="p-3.5 font-extrabold text-amber-600">
+                        <td className="p-3 font-bold">
+                          {isMissingOut ? (
+                            <button
+                              onClick={() => setEditingRecord(rec)}
+                              className="px-2 py-0.5 rounded-lg bg-amber-100/90 dark:bg-amber-950 text-amber-800 dark:text-amber-300 border border-amber-300 dark:border-amber-800 text-[10px] font-bold hover:bg-amber-200 transition-colors cursor-pointer flex items-center gap-1"
+                              title="انقر لتسجيل وقت الانصراف لهذا السجل"
+                            >
+                              <AlertCircle className="w-3 h-3 text-amber-600" />
+                              <span>غير مسجل (تعبئة)</span>
+                            </button>
+                          ) : (
+                            <div className="flex items-center gap-1">
+                              <span className="text-blue-600 font-mono font-bold">{rec.checkOut}</span>
+                              {rec.crossMidnight && (
+                                <span
+                                  className="px-1 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-[9px] font-bold"
+                                  title="وردية ليلية عابرة لمنتصف الليل"
+                                >
+                                  +1 يوم
+                                </span>
+                              )}
+                            </div>
+                          )}
+                        </td>
+                        <td className="p-3 text-center font-extrabold text-amber-600 font-mono">
                           {rec.delayMinutes > 0 ? `${rec.delayMinutes} د` : '-'}
                         </td>
-                        <td className="p-3.5">
+                        <td className="p-3 text-center font-extrabold text-purple-600 font-mono">
+                          {(rec.earlyLeaveMinutes || 0) > 0 ? `${rec.earlyLeaveMinutes} د` : '-'}
+                        </td>
+                        <td className="p-3 text-center font-mono font-bold text-slate-700 dark:text-slate-200">
+                          {(rec.actualWorkedHours || 0) > 0 ? `${rec.actualWorkedHours} س` : '-'}
+                        </td>
+                        <td className="p-3 text-center">
+                          {rec.halfDayDeduction ? (
+                            <span
+                              className="px-2 py-0.5 rounded-full bg-rose-100 dark:bg-rose-950 text-rose-700 dark:text-rose-300 font-bold text-[10px]"
+                              title={rec.halfDayReason || ''}
+                            >
+                              نصف يوم
+                            </span>
+                          ) : (
+                            <span className="text-slate-400">-</span>
+                          )}
+                        </td>
+                        <td className="p-3 text-center font-mono font-extrabold text-emerald-600">
+                          {(rec.regularOvertimeHours || 0) > 0
+                            ? `${rec.regularOvertimeHours} س`
+                            : (rec.pendingLargeOvertimeHours || 0) > 0
+                            ? <span className="text-amber-600" title="معلّق للمراجعة">({rec.pendingLargeOvertimeHours} س؟)</span>
+                            : '-'}
+                        </td>
+                        <td className="p-3 text-center font-mono font-extrabold text-teal-600">
+                          {(rec.fridayOvertimeHours || 0) > 0 ? `${rec.fridayOvertimeHours} س` : '-'}
+                        </td>
+                        <td className="p-3 text-center">
                           <span className={`px-2.5 py-0.5 rounded-full text-[10px] font-bold ${badge.color}`}>
                             {badge.label}
                           </span>
                         </td>
-                        <td className="p-3.5 text-center">
+                        <td className="p-3 max-w-[220px] truncate text-[10px] text-slate-600 dark:text-slate-300" title={rec.reviewNotes || rec.notes || ''}>
+                          {rec.reviewNotes || rec.halfDayReason || rec.notes || '-'}
+                        </td>
+                        <td className="p-3 text-center">
                           <button
                             onClick={() => setEditingRecord(rec)}
                             className="px-2.5 py-1.5 rounded-lg bg-blue-50 dark:bg-blue-950/60 hover:bg-blue-100 text-blue-700 dark:text-blue-300 font-bold text-xs border border-blue-200 dark:border-blue-800/60 flex items-center justify-center gap-1 transition-colors cursor-pointer"
                             title="تعديل وقت وسجل الحضور"
                           >
                             <Edit2 className="w-3.5 h-3.5" />
-                            <span>تعديل السجل</span>
+                            <span>تعديل</span>
                           </button>
                         </td>
                       </tr>
@@ -2964,7 +3124,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                   })
                 ) : (
                   <tr>
-                    <td colSpan={7} className="p-8 text-center text-slate-500 dark:text-slate-400">
+                    <td colSpan={16} className="p-8 text-center text-slate-500 dark:text-slate-400">
                       <div className="flex flex-col items-center justify-center space-y-3">
                         <div className="w-12 h-12 rounded-2xl bg-slate-100 dark:bg-slate-800 flex items-center justify-center text-slate-400">
                           <Clock className="w-6 h-6" />
@@ -2980,47 +3140,274 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                               ? 'جميع سجلات الحضور الحالية تحتوي على أوقات انصراف مكتملة.'
                               : attendance.length > 0
                               ? `يوجد إجمالي ${attendance.length} سجل حضور في تواريخ أخرى.`
-                                : 'جدول الحضور فارغ حالياً. يمكنك استيراد سجلات الحضور عبر ملفات CSV أو Excel (.xls, .xlsx) أو ملفات البصمة (.dat, .abt) مباشرة.'}
+                              : 'جدول الحضور فارغ حالياً. يمكنك استيراد سجلات الحضور عبر ملفات CSV أو Excel (.xls, .xlsx) أو ملفات البصمة (.dat, .abt) مباشرة.'}
                           </p>
                         </div>
-                          <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
-                            {filterOnlyMissingCheckouts ? (
+                        <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                          {filterOnlyMissingCheckouts ? (
+                            <button
+                              onClick={() => setFilterOnlyMissingCheckouts(false)}
+                              className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-sm flex items-center gap-2 cursor-pointer transition-colors"
+                            >
+                              <CalendarIcon className="w-4 h-4" />
+                              <span>عرض جميع السجلات</span>
+                            </button>
+                          ) : (
+                            <>
                               <button
-                                onClick={() => setFilterOnlyMissingCheckouts(false)}
-                                className="px-4 py-2 rounded-xl bg-blue-600 hover:bg-blue-700 text-white font-bold text-xs shadow-sm flex items-center gap-2 cursor-pointer transition-colors"
+                                onClick={handleSyncAllDevices}
+                                disabled={isBiometricSyncing}
+                                className="px-4 py-2 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-bold text-xs shadow-sm flex items-center gap-2 cursor-pointer transition-colors"
                               >
-                                <CalendarIcon className="w-4 h-4" />
-                                <span>عرض جميع السجلات</span>
+                                <RefreshCw className={`w-4 h-4 ${isBiometricSyncing ? 'animate-spin' : ''}`} />
+                                <span>سحب حركات البصمة الآن</span>
                               </button>
-                            ) : (
-                              <>
+                              <button
+                                onClick={() => fileInputRef.current?.click()}
+                                className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs shadow-sm flex items-center gap-2 cursor-pointer transition-colors"
+                              >
+                                <FileSpreadsheet className="w-4 h-4" />
+                                <span>استيراد ملفات الحضور (CSV / XLS / DAT / ABT)</span>
+                              </button>
+                              {attendance.length > 0 && selectedDate && (
                                 <button
-                                  onClick={handleSyncAllDevices}
-                                  disabled={isBiometricSyncing}
-                                  className="px-4 py-2 rounded-xl bg-gradient-to-r from-blue-600 to-indigo-600 hover:from-blue-700 hover:to-indigo-700 text-white font-bold text-xs shadow-sm flex items-center gap-2 cursor-pointer transition-colors"
+                                  onClick={() => setSelectedDate('')}
+                                  className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 font-bold text-xs cursor-pointer transition-colors"
                                 >
-                                  <RefreshCw className={`w-4 h-4 ${isBiometricSyncing ? 'animate-spin' : ''}`} />
-                                  <span>سحب حركات البصمة الآن</span>
+                                  إظهار كافة سجلات الحضور ({attendance.length})
                                 </button>
-                                <button
-                                  onClick={() => fileInputRef.current?.click()}
-                                  className="px-4 py-2 rounded-xl bg-amber-500 hover:bg-amber-600 text-white font-bold text-xs shadow-sm flex items-center gap-2 cursor-pointer transition-colors"
-                                >
-                                  <FileSpreadsheet className="w-4 h-4" />
-                                  <span>استيراد ملفات الحضور (CSV / XLS / DAT / ABT)</span>
-                                </button>
-                                {attendance.length > 0 && selectedDate && (
-                                  <button
-                                    onClick={() => setSelectedDate('')}
-                                    className="px-4 py-2 rounded-xl bg-slate-100 hover:bg-slate-200 dark:bg-slate-700 dark:hover:bg-slate-600 text-slate-700 dark:text-slate-200 font-bold text-xs cursor-pointer transition-colors"
-                                  >
-                                    إظهار كافة سجلات الحضور ({attendance.length})
-                                  </button>
-                                )}
-                              </>
-                            )}
-                          </div>
+                              )}
+                            </>
+                          )}
+                        </div>
                       </div>
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Review Alerts Subtab */}
+      {activeSubTab === 'alerts' && (
+        <div className="space-y-4">
+          <div className="p-4 rounded-2xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-extrabold text-slate-900 dark:text-white flex items-center gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600" />
+                <span>تنبيهات المراجعة والاعتماد ({filteredReviewAlerts.length})</span>
+              </h3>
+              <p className="text-[11px] text-slate-500 mt-0.5">
+                تشمل السجلات الناقصة، البصمات المكررة أو المتعددة، الورديات المستنتجة، الإضافي الكبير غير المعتمد، وعمل الوردية 3 يوم الجمعة.
+              </p>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-1.5">
+              {[
+                { key: 'all', label: `الكل (${reviewAlertRecords.length})` },
+                { key: 'incomplete', label: 'ناقص بصمة' },
+                { key: 'duplicate', label: 'تكرار بصمات' },
+                { key: 'inferred', label: 'وردية مستنتجة' },
+                { key: 'large_ot', label: 'إضافي كبير' },
+                { key: 'shift_mismatch', label: 'تعارض / الجمعة' },
+              ].map((item) => (
+                <button
+                  key={item.key}
+                  onClick={() => setAlertFilterType(item.key as any)}
+                  className={`px-3 py-1.5 rounded-xl text-xs font-bold transition-colors cursor-pointer ${
+                    alertFilterType === item.key
+                      ? 'bg-amber-600 text-white shadow-xs'
+                      : 'bg-slate-100 dark:bg-slate-900 text-slate-600 dark:text-slate-300 hover:bg-slate-200'
+                  }`}
+                >
+                  {item.label}
+                </button>
+              ))}
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-xs">
+            <table className="w-full text-right text-xs">
+              <thead className="bg-slate-50 dark:bg-slate-900/80 text-slate-600 dark:text-slate-300 font-bold border-b border-slate-200 dark:border-slate-700">
+                <tr>
+                  <th className="p-3">الموظف (الكود)</th>
+                  <th className="p-3">التاريخ / اليوم</th>
+                  <th className="p-3">الوردية</th>
+                  <th className="p-3">الدخول - الخروج</th>
+                  <th className="p-3">أسباب التنبيه</th>
+                  <th className="p-3 text-center">إجراءات المراجعة</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-700/60">
+                {filteredReviewAlerts.length > 0 ? (
+                  filteredReviewAlerts.map((rec, idx) => (
+                    <tr key={`alert-row-${rec.id}-${idx}`} className="hover:bg-amber-50/40 dark:hover:bg-amber-950/20">
+                      <td className="p-3 font-bold text-slate-800 dark:text-slate-100">
+                        {formatEmployeeDisplayName(rec.employeeName, rec.employeeId, employees)}
+                        <span className="block text-[10px] font-mono text-slate-400">{rec.employeeCode || '-'}</span>
+                      </td>
+                      <td className="p-3 font-mono text-slate-600 dark:text-slate-300">
+                        {rec.date}
+                        <span className="block text-[10px] font-sans text-slate-400">
+                          {rec.dayNameAr || getArabicDayName(rec.date)}
+                        </span>
+                      </td>
+                      <td className="p-3 font-bold text-slate-700 dark:text-slate-200">
+                        {rec.shiftName}
+                      </td>
+                      <td className="p-3 font-mono font-bold">
+                        <span className="text-emerald-600">{rec.checkIn || '-'}</span>
+                        {' ← '}
+                        <span className="text-blue-600">{rec.checkOut || '-'}</span>
+                      </td>
+                      <td className="p-3">
+                        <div className="flex flex-col gap-1">
+                          {(rec.reviewReasons || []).map((reason, rIdx) => (
+                            <span
+                              key={rIdx}
+                              className="inline-block px-2 py-0.5 rounded bg-amber-100/80 dark:bg-amber-950 text-amber-900 dark:text-amber-200 text-[11px] font-bold"
+                            >
+                              {reason}
+                            </span>
+                          ))}
+                        </div>
+                      </td>
+                      <td className="p-3">
+                        <div className="flex flex-wrap items-center justify-center gap-1.5">
+                          {(rec.pendingLargeOvertimeHours || 0) > 0 && !rec.approvedLargeOvertime && (
+                            <button
+                              onClick={() => handleApproveLargeOvertime(rec)}
+                              className="px-2.5 py-1 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-[11px] cursor-pointer"
+                            >
+                              اعتماد الإضافي ({rec.pendingLargeOvertimeHours} س)
+                            </button>
+                          )}
+                          {rec.isInferredShift && onUpdateEmployee && !rec.dayNameAr?.includes('الجمعة') && (
+                            <button
+                              onClick={() => handlePinAnchorShift(rec)}
+                              className="px-2.5 py-1 rounded-lg bg-indigo-600 hover:bg-indigo-700 text-white font-bold text-[11px] cursor-pointer"
+                              title="تثبيت هذه الوردية كوردية مرجعية للتدوير الأسبوعي"
+                            >
+                              تثبيت الوردية المرجعية
+                            </button>
+                          )}
+                          <button
+                            onClick={() => setEditingRecord(rec)}
+                            className="px-2.5 py-1 rounded-lg bg-blue-50 dark:bg-blue-950 text-blue-700 dark:text-blue-300 border border-blue-200 dark:border-blue-800 font-bold text-[11px] cursor-pointer"
+                          >
+                            تعديل / تعبئة
+                          </button>
+                        </div>
+                      </td>
+                    </tr>
+                  ))
+                ) : (
+                  <tr>
+                    <td colSpan={6} className="p-8 text-center text-slate-500 font-bold">
+                      لا توجد تنبيهات مراجعة مطابقة للفلتر الحالي.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        </div>
+      )}
+
+      {/* Monthly Employee Summary Subtab */}
+      {activeSubTab === 'monthly_summary' && (
+        <div className="space-y-4">
+          <div className="p-4 rounded-2xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 flex flex-wrap items-center justify-between gap-4">
+            <div className="flex items-center gap-3">
+              <BarChart3 className="w-5 h-5 text-emerald-600" />
+              <div>
+                <h3 className="text-sm font-extrabold text-slate-900 dark:text-white">
+                  الملخص الشهري للموظفين ({monthlySummaries.length} موظف)
+                </h3>
+                <p className="text-[11px] text-slate-500">
+                  إجمالي أيام الحضور والتأخير والانصراف المبكر وخصومات نصف اليوم وساعات الإضافي والجمعة.
+                </p>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center gap-2">
+              <input
+                type="month"
+                value={summaryMonth}
+                onChange={(e) => setSummaryMonth(e.target.value)}
+                className="py-1.5 px-3 text-xs rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-bold"
+              />
+              {summaryMonth && (
+                <button
+                  onClick={() => setSummaryMonth('')}
+                  className="px-3 py-1.5 rounded-xl bg-slate-100 dark:bg-slate-700 text-xs font-bold cursor-pointer"
+                >
+                  كل الشهور
+                </button>
+              )}
+              <button
+                onClick={handleExportMonthlySummaryExcel}
+                className="px-3.5 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs flex items-center gap-1.5 cursor-pointer"
+              >
+                <Download className="w-3.5 h-3.5" />
+                <span>تصدير الملخص لإكسيل</span>
+              </button>
+            </div>
+          </div>
+
+          <div className="overflow-x-auto rounded-2xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 shadow-xs">
+            <table className="w-full text-right text-xs whitespace-nowrap">
+              <thead className="bg-slate-50 dark:bg-slate-900/80 text-slate-600 dark:text-slate-300 font-bold border-b border-slate-200 dark:border-slate-700">
+                <tr>
+                  <th className="p-3">الموظف</th>
+                  <th className="p-3">الكود</th>
+                  <th className="p-3">الشهر</th>
+                  <th className="p-3 text-center">أيام الحضور</th>
+                  <th className="p-3 text-center">أيام تعبئة</th>
+                  <th className="p-3 text-center">دقائق التأخير</th>
+                  <th className="p-3 text-center">الانصراف المبكر</th>
+                  <th className="p-3 text-center">نصف يوم</th>
+                  <th className="p-3 text-center">ساعات العمل</th>
+                  <th className="p-3 text-center">إضافي عادي (س)</th>
+                  <th className="p-3 text-center">إضافي جمعة (س)</th>
+                  <th className="p-3 text-center">تنبيهات</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-slate-100 dark:divide-slate-700/60">
+                {monthlySummaries.length > 0 ? (
+                  monthlySummaries.map((s) => (
+                    <tr key={s.canonicalKey} className="hover:bg-slate-50 dark:hover:bg-slate-700/30">
+                      <td className="p-3 font-bold text-slate-800 dark:text-slate-100">
+                        {s.employeeName}
+                        <span className="block text-[10px] text-slate-400 font-normal">{s.department}</span>
+                      </td>
+                      <td className="p-3 font-mono text-slate-500">{s.employeeCode}</td>
+                      <td className="p-3 font-mono text-slate-600 dark:text-slate-300">{s.month}</td>
+                      <td className="p-3 text-center font-mono font-bold text-emerald-600">{s.attendedDays}</td>
+                      <td className="p-3 text-center font-mono font-bold text-orange-600">{s.incompleteDays}</td>
+                      <td className="p-3 text-center font-mono font-bold text-amber-600">{s.totalDelayMinutes} د</td>
+                      <td className="p-3 text-center font-mono font-bold text-purple-600">{s.totalEarlyLeaveMinutes} د</td>
+                      <td className="p-3 text-center font-mono font-bold text-rose-600">{s.halfDaysCount}</td>
+                      <td className="p-3 text-center font-mono font-bold">{s.totalActualWorkedHours} س</td>
+                      <td className="p-3 text-center font-mono font-extrabold text-blue-600">{s.totalRegularOvertimeHours} س</td>
+                      <td className="p-3 text-center font-mono font-extrabold text-teal-600">{s.totalFridayOvertimeHours} س</td>
+                      <td className="p-3 text-center">
+                        {s.reviewAlertsCount > 0 ? (
+                          <span className="px-2 py-0.5 rounded-full bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300 font-mono font-bold">
+                            {s.reviewAlertsCount}
+                          </span>
+                        ) : (
+                          <span className="text-slate-400">0</span>
+                        )}
+                      </td>
+                    </tr>
+                  ))
+                ) : (
+                  <tr>
+                    <td colSpan={12} className="p-8 text-center text-slate-500 font-bold">
+                      لا توجد سجلات حضور في الفترة المحددة.
                     </td>
                   </tr>
                 )}
@@ -3195,6 +3582,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                 >
                   <option value="present" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">حاضر (في الوقت)</option>
                   <option value="late" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">متأخر</option>
+                  <option value="incomplete" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">غير مسجل (تعبئة)</option>
                   <option value="absent" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">غائب</option>
                   <option value="leave" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">إجازة</option>
                   <option value="annual_leave" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">إجازة اعتيادية</option>
@@ -3203,6 +3591,27 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                   <option value="work_injury" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">إصابة عمل</option>
                   <option value="mission" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">مأمورية عمل</option>
                   <option value="early_leave" className="bg-white dark:bg-slate-900 text-slate-900 dark:text-white">انصراف مبكر</option>
+                </select>
+              </div>
+
+              <div>
+                <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">الوردية</label>
+                <select
+                  value={editingRecord.shiftName || ''}
+                  onChange={(e) =>
+                    setEditingRecord({
+                      ...editingRecord,
+                      shiftName: e.target.value,
+                      verificationMethod: 'manual',
+                    })
+                  }
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-bold cursor-pointer"
+                >
+                  {shifts.map((s) => (
+                    <option key={s.id} value={s.name}>
+                      {s.name} ({s.startTime} - {s.endTime})
+                    </option>
+                  ))}
                 </select>
               </div>
 
@@ -3227,15 +3636,39 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                 </div>
               </div>
 
-              <div>
-                <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">تأخير بالدقائق</label>
-                <input
-                  type="number"
-                  value={editingRecord.delayMinutes}
-                  onChange={(e) => setEditingRecord({ ...editingRecord, delayMinutes: Number(e.target.value) })}
-                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-amber-600"
-                />
+              <div className="grid grid-cols-2 gap-2">
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">تأخير (دقائق)</label>
+                  <input
+                    type="number"
+                    value={editingRecord.delayMinutes}
+                    onChange={(e) => setEditingRecord({ ...editingRecord, delayMinutes: Number(e.target.value) })}
+                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-amber-600"
+                  />
+                </div>
+                <div>
+                  <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">انصراف مبكر (دقائق)</label>
+                  <input
+                    type="number"
+                    value={editingRecord.earlyLeaveMinutes || 0}
+                    onChange={(e) => setEditingRecord({ ...editingRecord, earlyLeaveMinutes: Number(e.target.value) })}
+                    className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-purple-600"
+                  />
+                </div>
               </div>
+
+              {((editingRecord.pendingLargeOvertimeHours || 0) > 0 || editingRecord.approvedLargeOvertime) && (
+                <label className="flex items-center gap-2 p-2.5 rounded-xl bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-800 font-bold text-amber-900 dark:text-amber-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={Boolean(editingRecord.approvedLargeOvertime)}
+                    onChange={(e) =>
+                      setEditingRecord({ ...editingRecord, approvedLargeOvertime: e.target.checked })
+                    }
+                  />
+                  <span>اعتماد الإضافي الكبير ({editingRecord.pendingLargeOvertimeHours || editingRecord.regularOvertimeHours || 0} س)</span>
+                </label>
+              )}
 
               <div>
                 <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">ملاحظات / أسباب التأخير</label>
@@ -3734,6 +4167,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                         >
                           <option value="present">حاضر (في الوقت)</option>
                           <option value="late">متأخر</option>
+                          <option value="incomplete">غير مسجل (تعبئة)</option>
                           <option value="absent">غائب</option>
                           <option value="leave">إجازة</option>
                           <option value="annual_leave">إجازة اعتيادية</option>

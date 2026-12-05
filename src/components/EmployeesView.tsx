@@ -708,6 +708,8 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
       militaryStatus: newEmp.militaryStatus || 'أدى الخدمة',
       maritalStatus: newEmp.maritalStatus || 'أعزب',
       address: newEmp.address || '',
+      anchorShiftNumber: newEmp.anchorShiftNumber,
+      anchorWeekDate: newEmp.anchorWeekDate || undefined,
     };
 
     onAddEmployee(created, initialAssetCode);
@@ -742,6 +744,8 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
       militaryStatus: 'أدى الخدمة',
       maritalStatus: 'أعزب',
       address: '',
+      anchorShiftNumber: undefined,
+      anchorWeekDate: '',
     });
     setInitialAssetCode('');
   };
@@ -1563,6 +1567,35 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                 />
               </div>
 
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">الوردية المرجعية للتدوير الأسبوعي</label>
+                <select
+                  value={newEmp.anchorShiftNumber || ''}
+                  onChange={(e) =>
+                    setNewEmp({
+                      ...newEmp,
+                      anchorShiftNumber: e.target.value ? (Number(e.target.value) as 1 | 2 | 3) : undefined,
+                    })
+                  }
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                >
+                  <option value="">غير محدد (يُستنتج تلقائياً من البصمة)</option>
+                  <option value="1">الوردية 1 (08:00 - 16:00)</option>
+                  <option value="2">الوردية 2 (16:00 - 23:00)</option>
+                  <option value="3">الوردية 3 (23:00 - 08:00)</option>
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">تاريخ الأسبوع المرجعي (السبت)</label>
+                <input
+                  type="date"
+                  value={newEmp.anchorWeekDate || ''}
+                  onChange={(e) => setNewEmp({ ...newEmp, anchorWeekDate: e.target.value })}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                />
+              </div>
+
               <div className="space-y-1 sm:col-span-2">
                 <label className="font-bold text-slate-700 dark:text-slate-300">تسليم عهدة أولية (اختياري)</label>
                 <input
@@ -1798,6 +1831,35 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                   type="text"
                   value={editEmpForm.iqamaOrIdNumber}
                   onChange={(e) => setEditEmpForm({ ...editEmpForm, iqamaOrIdNumber: e.target.value })}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">الوردية المرجعية للتدوير الأسبوعي</label>
+                <select
+                  value={editEmpForm.anchorShiftNumber || ''}
+                  onChange={(e) =>
+                    setEditEmpForm({
+                      ...editEmpForm,
+                      anchorShiftNumber: e.target.value ? (Number(e.target.value) as 1 | 2 | 3) : undefined,
+                    })
+                  }
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                >
+                  <option value="">غير محدد (استنتاج تلقائي)</option>
+                  <option value="1">الوردية 1 (08:00 - 16:00)</option>
+                  <option value="2">الوردية 2 (16:00 - 23:00)</option>
+                  <option value="3">الوردية 3 (23:00 - 08:00)</option>
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">تاريخ الأسبوع المرجعي (السبت)</label>
+                <input
+                  type="date"
+                  value={editEmpForm.anchorWeekDate || ''}
+                  onChange={(e) => setEditEmpForm({ ...editEmpForm, anchorWeekDate: e.target.value })}
                   className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
                 />
               </div>
