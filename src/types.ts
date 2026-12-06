@@ -29,6 +29,7 @@ export interface Employee {
   housingAllowance: number;
   transportAllowance: number;
   otherAllowances: number;
+  incentive?: number; // الحافز الشهري
   gosiInsurance: number; // Insurance deduction
   iqamaOrIdNumber: string;
   iqamaExpiryDate: string; // YYYY-MM-DD

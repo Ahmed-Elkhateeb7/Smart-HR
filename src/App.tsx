@@ -239,6 +239,11 @@ export default function App() {
     // Create or update default Payroll Record for new employee
     setPayrollRecords((prev) => {
       const existingIdx = prev.findIndex((p) => p.employeeId === newEmp.id && p.month === '2026-07');
+      const totalAllowances = (newEmp.housingAllowance || 0) + (newEmp.transportAllowance || 0) + (newEmp.otherAllowances || 0);
+      const incentiveAmt = newEmp.incentive || 0;
+      const empShare = newEmp.employeeInsuranceShare !== undefined ? newEmp.employeeInsuranceShare : newEmp.gosiInsurance;
+      const taxAmt = newEmp.taxAmount || 0;
+
       if (existingIdx >= 0) {
         const copy = [...prev];
         copy[existingIdx] = {
@@ -248,8 +253,15 @@ export default function App() {
           position: newEmp.position,
           department: newEmp.department,
           baseSalary: newEmp.baseSalary,
-          allowances: newEmp.housingAllowance + newEmp.transportAllowance + newEmp.otherAllowances,
-          socialInsurance: newEmp.gosiInsurance,
+          allowances: totalAllowances,
+          bonus: incentiveAmt,
+          socialInsurance: empShare,
+          netSalary:
+            newEmp.baseSalary +
+            incentiveAmt +
+            totalAllowances -
+            empShare -
+            taxAmt,
         };
         return copy;
       }
@@ -264,7 +276,7 @@ export default function App() {
         department: newEmp.department,
         month: '2026-07',
         baseSalary: newEmp.baseSalary,
-        allowances: newEmp.housingAllowance + newEmp.transportAllowance + newEmp.otherAllowances,
+        allowances: totalAllowances,
         overtimeHours: 0,
         overtimeRate: 1.5,
         overtimePay: 0,
@@ -275,17 +287,17 @@ export default function App() {
         fridayOvertimeHours: 0,
         fridayOvertimeRate: 2.0,
         fridayOvertimePay: 0,
-        bonus: 0,
+        bonus: incentiveAmt,
         deductions: 0,
         latePenaltyDeduction: 0,
         loanInstallment: 0,
-        socialInsurance: newEmp.gosiInsurance,
+        socialInsurance: empShare,
         netSalary:
           newEmp.baseSalary +
-          newEmp.housingAllowance +
-          newEmp.transportAllowance +
-          newEmp.otherAllowances -
-          newEmp.gosiInsurance,
+          incentiveAmt +
+          totalAllowances -
+          empShare -
+          taxAmt,
         status: 'draft',
       };
       return [newPayrollRec, ...prev];
@@ -334,26 +346,35 @@ export default function App() {
 
     // Also update any matching fields in payroll records if needed (e.g. name, position, department, baseSalary, etc.)
     setPayrollRecords((prev) =>
-      prev.map((p) =>
-        p.employeeId === updatedEmp.id
-          ? {
-              ...p,
-              employeeName: updatedEmp.name,
-              position: updatedEmp.position,
-              department: updatedEmp.department,
-              baseSalary: updatedEmp.baseSalary,
-              allowances: updatedEmp.housingAllowance + updatedEmp.transportAllowance + updatedEmp.otherAllowances,
-              socialInsurance: updatedEmp.gosiInsurance,
-              netSalary:
-                updatedEmp.baseSalary +
-                updatedEmp.housingAllowance +
-                updatedEmp.transportAllowance +
-                updatedEmp.otherAllowances -
-                updatedEmp.gosiInsurance -
-                p.loanInstallment, // keep loanInstallment intact
-            }
-          : p
-      )
+      prev.map((p) => {
+        if (p.employeeId !== updatedEmp.id) return p;
+        const totalAllowances = (updatedEmp.housingAllowance || 0) + (updatedEmp.transportAllowance || 0) + (updatedEmp.otherAllowances || 0);
+        const empShare = updatedEmp.employeeInsuranceShare !== undefined ? updatedEmp.employeeInsuranceShare : updatedEmp.gosiInsurance;
+        const taxAmt = updatedEmp.taxAmount || 0;
+        const incentiveAmt = updatedEmp.incentive !== undefined ? updatedEmp.incentive : (p.bonus || 0);
+
+        return {
+          ...p,
+          employeeName: updatedEmp.name,
+          employeeCode: updatedEmp.employeeCode,
+          position: updatedEmp.position,
+          department: updatedEmp.department,
+          baseSalary: updatedEmp.baseSalary,
+          allowances: totalAllowances,
+          bonus: incentiveAmt,
+          socialInsurance: empShare,
+          netSalary:
+            updatedEmp.baseSalary +
+            incentiveAmt +
+            totalAllowances -
+            empShare -
+            taxAmt -
+            (p.loanInstallment || 0) -
+            (p.deductions || 0) -
+            (p.latePenaltyDeduction || 0) +
+            (p.overtimePay || 0),
+        };
+      })
     );
   };
 
@@ -641,6 +662,11 @@ export default function App() {
             (s.employeeName && emp.name && s.employeeName.trim() === emp.name.trim())
         );
 
+      const empShare = emp.employeeInsuranceShare !== undefined ? emp.employeeInsuranceShare : emp.gosiInsurance;
+      const incentiveAmt = emp.incentive || 0;
+      const totalAllowances = (emp.housingAllowance || 0) + (emp.transportAllowance || 0) + (emp.otherAllowances || 0);
+      const taxAmt = emp.taxAmount || 0;
+
       const baseRec: PayrollRecord = {
         id: `pay-${emp.id}-${month}-${Date.now()}`,
         employeeId: emp.id,
@@ -650,7 +676,7 @@ export default function App() {
         department: emp.department,
         month: month,
         baseSalary: emp.baseSalary,
-        allowances: emp.housingAllowance + emp.transportAllowance + emp.otherAllowances,
+        allowances: totalAllowances,
         overtimeHours: 0,
         overtimeRate: 1.5,
         overtimePay: 0,
@@ -661,18 +687,18 @@ export default function App() {
         fridayOvertimeHours: 0,
         fridayOvertimeRate: companySettings.fridayOvertimeRate ?? 2.0,
         fridayOvertimePay: 0,
-        bonus: 0,
+        bonus: incentiveAmt,
         deductions: 0,
         latePenaltyDeduction: 0,
         loanInstallment: loanInstallment,
-        socialInsurance: emp.gosiInsurance,
+        socialInsurance: empShare,
         netSalary:
           emp.baseSalary +
-          emp.housingAllowance +
-          emp.transportAllowance +
-          emp.otherAllowances -
+          incentiveAmt +
+          totalAllowances -
           loanInstallment -
-          emp.gosiInsurance,
+          empShare -
+          taxAmt,
         status: 'draft',
       };
 

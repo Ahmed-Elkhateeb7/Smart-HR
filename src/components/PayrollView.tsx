@@ -616,12 +616,12 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
         fridayOvertimeHours: summary.fridayHours,
         fridayOvertimeRate: 2.0,
         fridayOvertimePay: 0,
-        bonus: 0,
+        bonus: emp?.incentive || 0,
         deductions: 0,
         latePenaltyDeduction: 0,
         loanInstallment: 0,
         socialInsurance: summary.socialInsurance,
-        netSalary: Math.round(summary.baseSalary + summary.allowances - summary.socialInsurance),
+        netSalary: Math.round(summary.baseSalary + (emp?.incentive || 0) + summary.allowances - summary.socialInsurance),
         status: "draft",
       };
       const item = buildItem(draftPayrollRec, summary);
@@ -1508,8 +1508,9 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
             <tr>
               <th className="p-3.5 min-w-[150px]">الموظف والوظيفة</th>
               <th className="p-3.5 text-center">الراتب الأساسي</th>
-              <th className="p-3.5 text-center">الحوافز والبدلات ({currencySymbol})</th>
-              <th className="p-3.5 text-center">بدلات أخرى ({currencySymbol})</th>
+              <th className="p-3.5 text-center text-blue-600 dark:text-blue-400">الحوافز ({currencySymbol})</th>
+              <th className="p-3.5 text-center text-emerald-600 dark:text-emerald-400">البدلات ({currencySymbol})</th>
+              <th className="p-3.5 text-center text-teal-600 dark:text-teal-400">بدلات أخرى ({currencySymbol})</th>
               <th className="p-3.5 text-center">الخصم / التأخير</th>
               <th className="p-3.5 text-center">التأمينات / سلف</th>
               <th className="p-3.5 text-center font-black text-indigo-600 dark:text-indigo-400 bg-indigo-50/20 dark:bg-indigo-950/10 min-w-[110px]">
@@ -1616,7 +1617,27 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                       )}
                     </td>
 
-                    {/* Allowances (الحوافز والبدلات) */}
+                    {/* Incentives / Bonus (الحوافز) */}
+                    <td className="p-2 text-center">
+                      {isSpreadsheetMode && !isApproved ? (
+                        <input
+                          type="number"
+                          value={rec.bonus || ""}
+                          onChange={(e) =>
+                            handleFieldChange(rec, "bonus", e.target.value)
+                          }
+                          onFocus={(e) => e.target.select()}
+                          placeholder="0"
+                          className="w-20 p-1.5 text-center rounded-lg border border-blue-200 dark:border-blue-900 bg-blue-50/30 dark:bg-blue-950/20 font-bold text-xs focus:ring-1 focus:ring-blue-500 focus:outline-none text-blue-600 dark:text-blue-300"
+                        />
+                      ) : (
+                        <span className="font-bold text-blue-600 dark:text-blue-400">
+                          +{(rec.bonus || 0).toLocaleString()}
+                        </span>
+                      )}
+                    </td>
+
+                    {/* Allowances (البدلات) */}
                     <td className="p-2 text-center">
                       {isSpreadsheetMode && !isApproved ? (
                         <input
@@ -1629,7 +1650,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                           className="w-20 p-1.5 text-center rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50/30 dark:bg-emerald-950/20 font-bold text-xs focus:ring-1 focus:ring-emerald-500 focus:outline-none text-emerald-600 dark:text-emerald-300"
                         />
                       ) : (
-                        <span className="font-bold text-emerald-600">
+                        <span className="font-bold text-emerald-600 dark:text-emerald-400">
                           +{rec.allowances.toLocaleString()}
                         </span>
                       )}

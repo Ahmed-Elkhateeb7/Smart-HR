@@ -451,7 +451,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
               maritalStatus = v;
             } else if (k.includes('عسكر') || k.includes('تجنيد') || k.includes('military') || k.includes('جيش') || k.includes('خدمة')) {
               militaryStatus = v;
-            } else if (k.includes('عنوان') || k.includes('سكن') || k.includes('اقامة') || k.includes('اقام') || k.includes('address') || k.includes('محل')) {
+            } else if ((k.includes('عنوان') || k.includes('محل') || k.includes('address') || (k.includes('سكن') && !k.includes('بدل')) || (k.includes('اقام') && !k.includes('صلاحية') && !k.includes('انتهاء'))) && !k.includes('رقم')) {
               address = v;
             } else if (k.includes('هاتف') || k.includes('تليفون') || k.includes('موبايل') || k.includes('جوال') || k.includes('phone') || k.includes('mobile') || k.includes('tel')) {
               phone = v;
@@ -462,7 +462,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
             } else if (k.includes('راتب') || k.includes('salary') || k.includes('اساسي') || k.includes('أساسي') || k.includes('basic')) {
               const num = parseFloat(v.replace(/[^0-9.]/g, ''));
               if (!isNaN(num)) baseSalary = num;
-            } else if (k.includes('حافز') || k.includes('مكافأ') || k.includes('مكافا') || k.includes('incentive') || k.includes('bonus')) {
+            } else if (k.includes('حافز') || k.includes('حوافز') || k.includes('مكافأ') || k.includes('مكافا') || k.includes('incentive') || k.includes('bonus')) {
               const num = parseFloat(v.replace(/[^0-9.]/g, ''));
               if (!isNaN(num)) incentiveVal = num;
             } else if (k.includes('سكن') || k.includes('housing')) {
@@ -536,8 +536,6 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
             finalStatus = 'resigned';
           }
 
-          const combinedOtherAllowances = (allowancesVal || 0) + (incentiveVal || 0);
-
           const newEmpItem: Employee = {
             id: `emp-dat-${cleanCode}`,
             employeeCode: finalCode,
@@ -550,7 +548,8 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
             baseSalary: baseSalary || 0,
             housingAllowance: housingVal || 0,
             transportAllowance: transportVal || 0,
-            otherAllowances: combinedOtherAllowances || 0,
+            otherAllowances: allowancesVal || 0,
+            incentive: incentiveVal || 0,
             gosiInsurance: employeeInsuranceShare || 0,
             iqamaOrIdNumber: nationalId || finalCode,
             iqamaExpiryDate: iqamaExpiryDate || '',
@@ -620,6 +619,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
     housingAllowance: 0,
     transportAllowance: 0,
     otherAllowances: 0,
+    incentive: 0,
     gosiInsurance: 0,
     iqamaOrIdNumber: '',
     iqamaExpiryDate: '',
@@ -689,6 +689,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
       housingAllowance: Number(newEmp.housingAllowance) || 0,
       transportAllowance: Number(newEmp.transportAllowance) || 0,
       otherAllowances: Number(newEmp.otherAllowances) || 0,
+      incentive: Number(newEmp.incentive) || 0,
       gosiInsurance: empShare,
       iqamaOrIdNumber: natId,
       iqamaExpiryDate: newEmp.iqamaExpiryDate || '',
@@ -725,6 +726,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
       housingAllowance: 0,
       transportAllowance: 0,
       otherAllowances: 0,
+      incentive: 0,
       gosiInsurance: 0,
       iqamaOrIdNumber: '',
       iqamaExpiryDate: '',
@@ -872,6 +874,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                 <th className="p-3.5">التليفون</th>
                 <th className="p-3.5">القسم والوظيفة</th>
                 <th className="p-3.5">الراتب الأساسي</th>
+                <th className="p-3.5 text-blue-600 dark:text-blue-400">الحافز</th>
                 <th className="p-3.5">البدلات</th>
                 <th className="p-3.5">التأمينات</th>
                 <th className="p-3.5">الرقم التأميني</th>
@@ -942,6 +945,9 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                     </td>
                     <td className="p-3.5 font-extrabold text-slate-900 dark:text-white">
                       {emp.baseSalary.toLocaleString()} {currencySymbol}
+                    </td>
+                    <td className="p-3.5 font-bold text-blue-600 dark:text-blue-400">
+                      +{(emp.incentive || 0).toLocaleString()} {currencySymbol}
                     </td>
                     <td className="p-3.5 font-bold text-emerald-600 dark:text-emerald-400">
                       +{totalAllowances.toLocaleString()} {currencySymbol}
@@ -1033,7 +1039,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
         /* Employees Grid Cards Mode */
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {filteredEmployees.map((emp) => {
-            const totalSalary = emp.baseSalary + emp.housingAllowance + emp.transportAllowance + emp.otherAllowances;
+            const totalSalary = emp.baseSalary + (emp.incentive || 0) + emp.housingAllowance + emp.transportAllowance + emp.otherAllowances;
 
             return (
               <div
@@ -1238,7 +1244,11 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                     <span className="font-extrabold">{activeProfileEmployee.baseSalary.toLocaleString()} {currencySymbol}</span>
                   </div>
                   <div className="flex justify-between">
-                    <span className="text-slate-500">الحوافز والبدلات:</span>
+                    <span className="text-slate-500">الحافز الشهري:</span>
+                    <span className="font-bold text-blue-600">+{(activeProfileEmployee.incentive || 0).toLocaleString()} {currencySymbol}</span>
+                  </div>
+                  <div className="flex justify-between">
+                    <span className="text-slate-500">بدل السكن:</span>
                     <span className="font-bold text-emerald-600">+{activeProfileEmployee.housingAllowance.toLocaleString()} {currencySymbol}</span>
                   </div>
                   <div className="flex justify-between">
@@ -1266,6 +1276,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                     <span className="text-blue-600 dark:text-blue-400">
                       {(
                         activeProfileEmployee.baseSalary +
+                        (activeProfileEmployee.incentive || 0) +
                         activeProfileEmployee.housingAllowance +
                         activeProfileEmployee.transportAllowance +
                         activeProfileEmployee.otherAllowances -
@@ -1491,12 +1502,23 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
               </div>
 
               <div className="space-y-1">
-                <label className="font-bold text-slate-700 dark:text-slate-300">الحوافز والبدلات ({currencySymbol})</label>
+                <label className="font-bold text-slate-700 dark:text-slate-300">الحافز ({currencySymbol})</label>
+                <input
+                  type="number"
+                  value={newEmp.incentive || ''}
+                  onChange={(e) => setNewEmp({ ...newEmp, incentive: e.target.value === '' ? 0 : Number(e.target.value) })}
+                  placeholder="أدخل قيمة الحافز..."
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-blue-600"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">بدل السكن ({currencySymbol})</label>
                 <input
                   type="number"
                   value={newEmp.housingAllowance || ''}
                   onChange={(e) => setNewEmp({ ...newEmp, housingAllowance: e.target.value === '' ? 0 : Number(e.target.value) })}
-                  placeholder="أدخل الحوافز والبدلات..."
+                  placeholder="أدخل بدل السكن..."
                   className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
                 />
               </div>
@@ -1513,24 +1535,73 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
               </div>
 
               <div className="space-y-1">
-                <label className="font-bold text-slate-700 dark:text-slate-300">بدلات أخرى ({currencySymbol})</label>
+                <label className="font-bold text-slate-700 dark:text-slate-300">البدلات / بدلات أخرى ({currencySymbol})</label>
                 <input
                   type="number"
                   value={newEmp.otherAllowances || ''}
                   onChange={(e) => setNewEmp({ ...newEmp, otherAllowances: e.target.value === '' ? 0 : Number(e.target.value) })}
-                  placeholder="أدخل بدلات أخرى..."
-                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                  placeholder="أدخل البدلات..."
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-emerald-600"
                 />
               </div>
 
               <div className="space-y-1">
-                <label className="font-bold text-slate-700 dark:text-slate-300">تأمين اجتماعي مستقطع ({currencySymbol})</label>
+                <label className="font-bold text-slate-700 dark:text-slate-300">التأمينات (الحالة التأمينية)</label>
+                <select
+                  value={newEmp.insuranceStatus || 'خاضع للتأمين'}
+                  onChange={(e) => setNewEmp({ ...newEmp, insuranceStatus: e.target.value })}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-bold cursor-pointer text-xs"
+                >
+                  <option value="خاضع للتأمين">خاضع للتأمين</option>
+                  <option value="غير خاضع">غير خاضع</option>
+                  <option value="معفى">معفى</option>
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">الرقم التأميني</label>
+                <input
+                  type="text"
+                  value={newEmp.insuranceNumber || ''}
+                  onChange={(e) => setNewEmp({ ...newEmp, insuranceNumber: e.target.value })}
+                  placeholder="أدخل الرقم التأميني..."
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">حصة العامل - التأمينات ({currencySymbol})</label>
                 <input
                   type="number"
-                  value={newEmp.gosiInsurance || ''}
-                  onChange={(e) => setNewEmp({ ...newEmp, gosiInsurance: e.target.value === '' ? 0 : Number(e.target.value) })}
-                  placeholder="أدخل التأمين الاجتماعي المستقطع..."
-                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-red-600"
+                  value={newEmp.employeeInsuranceShare || ''}
+                  onChange={(e) => {
+                    const val = e.target.value === '' ? 0 : Number(e.target.value);
+                    setNewEmp({ ...newEmp, employeeInsuranceShare: val, gosiInsurance: val });
+                  }}
+                  placeholder="أدخل حصة العامل..."
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-rose-600"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">حصة صاحب العمل - التأمينات ({currencySymbol})</label>
+                <input
+                  type="number"
+                  value={newEmp.employerInsuranceShare || ''}
+                  onChange={(e) => setNewEmp({ ...newEmp, employerInsuranceShare: e.target.value === '' ? 0 : Number(e.target.value) })}
+                  placeholder="أدخل حصة صاحب العمل..."
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-indigo-600"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">الضريبة ({currencySymbol})</label>
+                <input
+                  type="number"
+                  value={newEmp.taxAmount || ''}
+                  onChange={(e) => setNewEmp({ ...newEmp, taxAmount: e.target.value === '' ? 0 : Number(e.target.value) })}
+                  placeholder="أدخل قيمة الضريبة..."
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-amber-600"
                 />
               </div>
 
@@ -1557,12 +1628,75 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
               </div>
 
               <div className="space-y-1">
-                <label className="font-bold text-slate-700 dark:text-slate-300">الرقم القومي / جواز السفر</label>
+                <label className="font-bold text-slate-700 dark:text-slate-300">الرقم القومي (14 رقم)</label>
                 <input
                   type="text"
-                  value={newEmp.iqamaOrIdNumber || ''}
-                  onChange={(e) => setNewEmp({ ...newEmp, iqamaOrIdNumber: e.target.value })}
+                  value={newEmp.nationalId || newEmp.iqamaOrIdNumber || ''}
+                  onChange={(e) => setNewEmp({ ...newEmp, nationalId: e.target.value, iqamaOrIdNumber: e.target.value })}
                   placeholder="الرقم القومي (14 رقم)"
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">صلاحية الهوية</label>
+                <input
+                  type="date"
+                  value={newEmp.iqamaExpiryDate || ''}
+                  onChange={(e) => setNewEmp({ ...newEmp, iqamaExpiryDate: e.target.value })}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">تاريخ الميلاد</label>
+                <input
+                  type="date"
+                  value={newEmp.birthDate || ''}
+                  onChange={(e) => setNewEmp({ ...newEmp, birthDate: e.target.value })}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">الحالة الاجتماعية</label>
+                <select
+                  value={newEmp.maritalStatus || 'أعزب'}
+                  onChange={(e) => setNewEmp({ ...newEmp, maritalStatus: e.target.value })}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-bold cursor-pointer text-xs"
+                >
+                  <option value="أعزب">أعزب</option>
+                  <option value="عزباء">عزباء</option>
+                  <option value="متزوج">متزوج</option>
+                  <option value="متزوجة">متزوجة</option>
+                  <option value="متزوج ويعول">متزوج ويعول</option>
+                  <option value="مطلق">مطلق</option>
+                  <option value="أرمل">أرمل</option>
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">الخدمة العسكرية</label>
+                <select
+                  value={newEmp.militaryStatus || 'أدى الخدمة'}
+                  onChange={(e) => setNewEmp({ ...newEmp, militaryStatus: e.target.value })}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-bold cursor-pointer text-xs"
+                >
+                  <option value="أدى الخدمة">أدى الخدمة</option>
+                  <option value="معفى نهائي">معفى نهائي</option>
+                  <option value="معفى مؤقت">معفى مؤقت</option>
+                  <option value="غير مطلوب">غير مطلوب</option>
+                  <option value="مؤجل">مؤجل</option>
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">العنوان بالتفصيل</label>
+                <input
+                  type="text"
+                  value={newEmp.address || ''}
+                  onChange={(e) => setNewEmp({ ...newEmp, address: e.target.value })}
+                  placeholder="المحافظة - المدينة - الشارع..."
                   className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
                 />
               </div>
@@ -1766,7 +1900,17 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
               </div>
 
               <div className="space-y-1">
-                <label className="font-bold text-slate-700 dark:text-slate-300">الحوافز والبدلات ({currencySymbol})</label>
+                <label className="font-bold text-slate-700 dark:text-slate-300">الحافز ({currencySymbol})</label>
+                <input
+                  type="number"
+                  value={editEmpForm.incentive || 0}
+                  onChange={(e) => setEditEmpForm({ ...editEmpForm, incentive: Number(e.target.value) })}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-blue-600"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">بدل السكن ({currencySymbol})</label>
                 <input
                   type="number"
                   value={editEmpForm.housingAllowance}
@@ -1786,22 +1930,68 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
               </div>
 
               <div className="space-y-1">
-                <label className="font-bold text-slate-700 dark:text-slate-300">بدلات أخرى ({currencySymbol})</label>
+                <label className="font-bold text-slate-700 dark:text-slate-300">البدلات / بدلات أخرى ({currencySymbol})</label>
                 <input
                   type="number"
                   value={editEmpForm.otherAllowances}
                   onChange={(e) => setEditEmpForm({ ...editEmpForm, otherAllowances: Number(e.target.value) })}
-                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-emerald-600"
                 />
               </div>
 
               <div className="space-y-1">
-                <label className="font-bold text-slate-700 dark:text-slate-300">تأمين اجتماعي مستقطع ({currencySymbol})</label>
+                <label className="font-bold text-slate-700 dark:text-slate-300">التأمينات (الحالة التأمينية)</label>
+                <select
+                  value={editEmpForm.insuranceStatus || 'خاضع للتأمين'}
+                  onChange={(e) => setEditEmpForm({ ...editEmpForm, insuranceStatus: e.target.value })}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-bold cursor-pointer text-xs"
+                >
+                  <option value="خاضع للتأمين">خاضع للتأمين</option>
+                  <option value="غير خاضع">غير خاضع</option>
+                  <option value="معفى">معفى</option>
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">الرقم التأميني</label>
+                <input
+                  type="text"
+                  value={editEmpForm.insuranceNumber || ''}
+                  onChange={(e) => setEditEmpForm({ ...editEmpForm, insuranceNumber: e.target.value })}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">حصة العامل - التأمينات ({currencySymbol})</label>
                 <input
                   type="number"
-                  value={editEmpForm.gosiInsurance}
-                  onChange={(e) => setEditEmpForm({ ...editEmpForm, gosiInsurance: Number(e.target.value) })}
-                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-red-600"
+                  value={editEmpForm.employeeInsuranceShare !== undefined ? editEmpForm.employeeInsuranceShare : editEmpForm.gosiInsurance}
+                  onChange={(e) => {
+                    const val = Number(e.target.value);
+                    setEditEmpForm({ ...editEmpForm, employeeInsuranceShare: val, gosiInsurance: val });
+                  }}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-rose-600"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">حصة صاحب العمل - التأمينات ({currencySymbol})</label>
+                <input
+                  type="number"
+                  value={editEmpForm.employerInsuranceShare || 0}
+                  onChange={(e) => setEditEmpForm({ ...editEmpForm, employerInsuranceShare: Number(e.target.value) })}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-indigo-600"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">الضريبة ({currencySymbol})</label>
+                <input
+                  type="number"
+                  value={editEmpForm.taxAmount || 0}
+                  onChange={(e) => setEditEmpForm({ ...editEmpForm, taxAmount: Number(e.target.value) })}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-amber-600"
                 />
               </div>
 
@@ -1826,11 +2016,73 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
               </div>
 
               <div className="space-y-1">
-                <label className="font-bold text-slate-700 dark:text-slate-300">الرقم القومي / جواز السفر</label>
+                <label className="font-bold text-slate-700 dark:text-slate-300">الرقم القومي (14 رقم)</label>
                 <input
                   type="text"
-                  value={editEmpForm.iqamaOrIdNumber}
-                  onChange={(e) => setEditEmpForm({ ...editEmpForm, iqamaOrIdNumber: e.target.value })}
+                  value={editEmpForm.nationalId || editEmpForm.iqamaOrIdNumber}
+                  onChange={(e) => setEditEmpForm({ ...editEmpForm, nationalId: e.target.value, iqamaOrIdNumber: e.target.value })}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-mono font-bold"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">صلاحية الهوية</label>
+                <input
+                  type="date"
+                  value={editEmpForm.iqamaExpiryDate || ''}
+                  onChange={(e) => setEditEmpForm({ ...editEmpForm, iqamaExpiryDate: e.target.value })}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">تاريخ الميلاد</label>
+                <input
+                  type="date"
+                  value={editEmpForm.birthDate || ''}
+                  onChange={(e) => setEditEmpForm({ ...editEmpForm, birthDate: e.target.value })}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
+                />
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">الحالة الاجتماعية</label>
+                <select
+                  value={editEmpForm.maritalStatus || 'أعزب'}
+                  onChange={(e) => setEditEmpForm({ ...editEmpForm, maritalStatus: e.target.value })}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-bold cursor-pointer text-xs"
+                >
+                  <option value="أعزب">أعزب</option>
+                  <option value="عزباء">عزباء</option>
+                  <option value="متزوج">متزوج</option>
+                  <option value="متزوجة">متزوجة</option>
+                  <option value="متزوج ويعول">متزوج ويعول</option>
+                  <option value="مطلق">مطلق</option>
+                  <option value="أرمل">أرمل</option>
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">الخدمة العسكرية</label>
+                <select
+                  value={editEmpForm.militaryStatus || 'أدى الخدمة'}
+                  onChange={(e) => setEditEmpForm({ ...editEmpForm, militaryStatus: e.target.value })}
+                  className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-white font-bold cursor-pointer text-xs"
+                >
+                  <option value="أدى الخدمة">أدى الخدمة</option>
+                  <option value="معفى نهائي">معفى نهائي</option>
+                  <option value="معفى مؤقت">معفى مؤقت</option>
+                  <option value="غير مطلوب">غير مطلوب</option>
+                  <option value="مؤجل">مؤجل</option>
+                </select>
+              </div>
+
+              <div className="space-y-1">
+                <label className="font-bold text-slate-700 dark:text-slate-300">العنوان بالتفصيل</label>
+                <input
+                  type="text"
+                  value={editEmpForm.address || ''}
+                  onChange={(e) => setEditEmpForm({ ...editEmpForm, address: e.target.value })}
                   className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold"
                 />
               </div>
@@ -2000,6 +2252,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                         <th className="p-2.5">القسم</th>
                         <th className="p-2.5">الوظيفة</th>
                         <th className="p-2.5">الراتب الأساسي</th>
+                        <th className="p-2.5 text-blue-600 dark:text-blue-400">الحافز</th>
                         <th className="p-2.5 text-emerald-600 dark:text-emerald-400">البدلات</th>
                         <th className="p-2.5">إجمالي الراتب</th>
                         <th className="p-2.5">التأمينات</th>
@@ -2011,7 +2264,7 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                     <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                       {parsedImportEmps.map((emp, idx) => {
                         const totalAllowances = emp.housingAllowance + emp.transportAllowance + emp.otherAllowances;
-                        const totalSalary = emp.baseSalary + totalAllowances;
+                        const totalSalary = emp.baseSalary + (emp.incentive || 0) + totalAllowances;
                         const empShare = emp.employeeInsuranceShare !== undefined ? emp.employeeInsuranceShare : emp.gosiInsurance;
                         return (
                           <tr key={idx} className="hover:bg-slate-50 dark:hover:bg-slate-800/50 whitespace-nowrap">
@@ -2023,6 +2276,9 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
                             <td className="p-2.5 text-slate-600 dark:text-slate-400">{emp.position}</td>
                             <td className="p-2.5 font-bold text-slate-800 dark:text-slate-200">
                               {emp.baseSalary.toLocaleString()} {currencySymbol}
+                            </td>
+                            <td className="p-2.5 font-bold text-blue-600 dark:text-blue-400">
+                              +{(emp.incentive || 0).toLocaleString()} {currencySymbol}
                             </td>
                             <td className="p-2.5 font-bold text-emerald-600 dark:text-emerald-400">
                               +{totalAllowances.toLocaleString()} {currencySymbol}
