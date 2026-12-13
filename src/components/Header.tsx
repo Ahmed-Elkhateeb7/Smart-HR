@@ -40,6 +40,7 @@ import {
   AttendanceRecord,
   Department
 } from '../types';
+import { PWAInstallButton } from './PWAInstallButton';
 
 interface HeaderProps {
   alerts: SystemAlert[];
@@ -778,8 +779,10 @@ export const Header: React.FC<HeaderProps> = ({
         </div>
       </div>
 
-      {/* Right Controls: AI Assistant Shortcut, Notifications */}
+      {/* Right Controls: PWA Install, AI Assistant Shortcut, Notifications */}
       <div className="flex items-center gap-2 md:gap-3 shrink-0">
+        <PWAInstallButton />
+
         {/* Quick AI Generator Button */}
         <button
           id="header-ai-quick-btn"

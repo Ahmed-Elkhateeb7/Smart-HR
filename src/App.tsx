@@ -17,6 +17,7 @@ import { TrainingView } from './components/TrainingView';
 import { LoginView } from './components/LoginView';
 import { MobileAttendanceView } from './components/mobile/MobileAttendanceView';
 import { CvAnalyzerView } from './components/CvAnalyzerView';
+import { OfflineIndicator } from './components/OfflineIndicator';
 
 import {
   initialEmployees,
@@ -914,23 +915,31 @@ export default function App() {
   };
 
   if (!isAuthenticated) {
-    return <LoginView onLogin={handleLogin} />;
+    return (
+      <>
+        <LoginView onLogin={handleLogin} />
+        <OfflineIndicator />
+      </>
+    );
   }
 
   if (isKioskUser) {
     return (
-      <MobileAttendanceView
-        employees={employees}
-        companySettings={companySettings}
-        shifts={shifts}
-        attendanceRecords={attendanceRecords}
-        onAddAttendanceRecord={handleAddAttendanceRecord}
-        onUpdateAttendanceRecord={handleUpdateAttendanceRecord}
-        onRecordPunch={handleAddAttendanceRecord}
-        isStandalone={true}
-        isKiosk={true}
-        onLogout={handleLogout}
-      />
+      <>
+        <MobileAttendanceView
+          employees={employees}
+          companySettings={companySettings}
+          shifts={shifts}
+          attendanceRecords={attendanceRecords}
+          onAddAttendanceRecord={handleAddAttendanceRecord}
+          onUpdateAttendanceRecord={handleUpdateAttendanceRecord}
+          onRecordPunch={handleAddAttendanceRecord}
+          isStandalone={true}
+          isKiosk={true}
+          onLogout={handleLogout}
+        />
+        <OfflineIndicator />
+      </>
     );
   }
 
@@ -1215,6 +1224,7 @@ export default function App() {
           )}
         </main>
       </div>
+      <OfflineIndicator />
     </div>
   );
 }
