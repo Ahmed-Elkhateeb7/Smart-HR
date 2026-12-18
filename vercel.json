@@ -2,7 +2,7 @@
   "buildCommand": "vite build",
   "outputDirectory": "dist",
   "functions": {
-    "api/index.ts": {
+    "api/**/*.ts": {
       "maxDuration": 60
     }
   },
@@ -27,10 +27,6 @@
     }
   ],
   "rewrites": [
-    {
-      "source": "/api/(.*)",
-      "destination": "/api/index.ts"
-    },
     {
       "source": "/((?!api/|assets/|sw\\.js|workbox-.*\\.js|manifest\\.json|.*\\.(?:png|svg|ico|jpg|jpeg|webp|woff2?|css|js|map)).*)",
       "destination": "/index.html"
