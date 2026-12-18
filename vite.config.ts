@@ -32,6 +32,12 @@ export default defineConfig(() => {
           runtimeCaching: [
             {
               urlPattern: ({ url }) => url.pathname.startsWith('/api/'),
+              method: 'GET',
+              handler: 'NetworkOnly',
+            },
+            {
+              urlPattern: ({ url }) => url.pathname.startsWith('/api/'),
+              method: 'POST',
               handler: 'NetworkOnly',
             },
             {

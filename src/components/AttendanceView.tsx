@@ -1294,7 +1294,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     setAppliedFixIds([]);
 
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 45000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 58000);
 
     try {
       const resolvedRules = resolveAttendanceSettings(companySettings);
@@ -1302,7 +1302,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         recordsToReview,
         employees || [],
         rawPunchesMapArg,
-        12
+        10
       );
       const rulesSummary = `سماح التأخير: ${resolvedRules.checkInGraceMinutes} د | سماح الانصراف المبكر: ${resolvedRules.earlyLeaveGraceMinutes} د | نافذة إزالة التكرار: ${resolvedRules.duplicatePunchWindowMinutes} د | تنبيه الإضافي الكبير: ${resolvedRules.largeOvertimeAlertHours} س | نظام إضافي الجمعة: ${resolvedRules.fridayOvertimeMode}`;
 
@@ -1371,7 +1371,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     } catch (err: any) {
       if (err?.name === 'AbortError') {
         setAiAuditError(
-          'استغرقت المراجعة الذكية وقتاً أطول من المتوقع (تجاوزت 45 ثانية). يرجى الضغط على "تشغيل التدقيق" للمحاولة مرة أخرى.'
+          'استغرقت المراجعة الذكية وقتاً أطول من المتوقع (تجاوزت 58 ثانية). يرجى الضغط على "تشغيل التدقيق" للمحاولة مرة أخرى.'
         );
       } else if (err instanceof TypeError) {
         setAiAuditError(
