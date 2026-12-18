@@ -59,21 +59,32 @@ export const AttendanceAiAuditPanel: React.FC<AttendanceAiAuditPanelProps> = ({
             <h4 className="text-xs font-extrabold text-slate-900 dark:text-white flex items-center gap-1.5">
               <span>المراجعة الذكية لحركات البصمة</span>
               {result && !isLoading && (
-                <span
-                  className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
-                    result.overall_health === 'clean'
-                      ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                <>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      result.auditSource === 'local'
+                        ? 'bg-sky-100 text-sky-700 dark:bg-sky-950 dark:text-sky-300'
+                        : 'bg-violet-100 text-violet-700 dark:bg-violet-950 dark:text-violet-300'
+                    }`}
+                  >
+                    {result.auditSource === 'local' ? 'فحص محلي فوري' : 'مدقق Gemini الذكي'}
+                  </span>
+                  <span
+                    className={`px-2 py-0.5 rounded-full text-[10px] font-bold ${
+                      result.overall_health === 'clean'
+                        ? 'bg-emerald-100 text-emerald-700 dark:bg-emerald-950 dark:text-emerald-300'
+                        : result.overall_health === 'issues_found'
+                        ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
+                        : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
+                    }`}
+                  >
+                    {result.overall_health === 'clean'
+                      ? 'سليم بالكامل'
                       : result.overall_health === 'issues_found'
-                      ? 'bg-rose-100 text-rose-700 dark:bg-rose-950 dark:text-rose-300'
-                      : 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
-                  }`}
-                >
-                  {result.overall_health === 'clean'
-                    ? 'سليم بالكامل'
-                    : result.overall_health === 'issues_found'
-                    ? 'توجد حالات تحتاج تصحيح'
-                    : 'توجد ملاحظات للمراجعة'}
-                </span>
+                      ? 'توجد حالات تحتاج تصحيح'
+                      : 'توجد ملاحظات للمراجعة'}
+                  </span>
+                </>
               )}
             </h4>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
@@ -103,10 +114,17 @@ export const AttendanceAiAuditPanel: React.FC<AttendanceAiAuditPanelProps> = ({
       </div>
 
       {/* Loading state */}
-      {isLoading && (
+      {isLoading && !result && (
         <div className="flex items-center gap-3 p-3.5 rounded-xl bg-white/80 dark:bg-slate-800/70 border border-indigo-100 dark:border-indigo-900/50 text-xs text-indigo-800 dark:text-indigo-200 font-bold">
           <Loader2 className="w-4 h-4 animate-spin text-indigo-600 shrink-0" />
           <span>جارٍ فحص تسلسل بصمات الموظفين واكتشاف أي تعارضات أو ورديات متصلة أو أخطاء خفية...</span>
+        </div>
+      )}
+
+      {isLoading && result && (
+        <div className="flex items-center gap-2 px-3 py-2 rounded-xl bg-indigo-50/90 dark:bg-indigo-950/50 border border-indigo-100 dark:border-indigo-900/50 text-[11px] text-indigo-700 dark:text-indigo-300 font-semibold">
+          <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+          <span>تم عرض الفحص المحلي الفوري — جارٍ التحقق من توفر تدقيق Gemini الإضافي...</span>
         </div>
       )}
 
@@ -124,7 +142,7 @@ export const AttendanceAiAuditPanel: React.FC<AttendanceAiAuditPanelProps> = ({
       )}
 
       {/* Results */}
-      {!isLoading && result && (
+      {result && (
         <div className="space-y-3">
           {/* Summary */}
           <div className="p-3 rounded-xl bg-white dark:bg-slate-800/80 border border-slate-200/80 dark:border-slate-700/80 text-xs text-slate-700 dark:text-slate-200 leading-relaxed font-medium">

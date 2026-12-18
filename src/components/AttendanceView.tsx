@@ -76,6 +76,7 @@ import {
   parseYMDLocal,
   RawPunchEvent,
   resolveAttendanceSettings,
+  runLocalAttendanceAudit,
 } from '../utils/attendanceEngine';
 import { BiometricDeviceModal } from './biometric/BiometricDeviceModal';
 import { BiometricSyncModal } from './biometric/BiometricSyncModal';
@@ -1272,7 +1273,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     triggerNotification('تم تحميل نموذج إكسيل لاستيراد سجلات الحضور بنجاح.');
   };
 
-  // Run server-side AI biometric auditor on attendance batch + raw punch timelines
+  // Run instant local smart auditor immediately across ALL records, then enhance with Gemini AI if configured
   const runAiAttendanceAudit = async (
     recordsToReview: AttendanceRecord[],
     fileNamesArg: string[] = [],
@@ -1283,19 +1284,28 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       return;
     }
 
-    if (typeof navigator !== 'undefined' && !navigator.onLine) {
-      setAiAuditError(
-        'لا يوجد اتصال بالإنترنت حالياً. تتطلب المراجعة الذكية اتصالاً بالشبكة، بينما تم حفظ نتائج المحرك الحسابي محلياً.'
-      );
-      return;
-    }
-
-    setIsAiAuditing(true);
     setAiAuditError(null);
     setAppliedFixIds([]);
 
+    // 1. Instant local smart audit across the entire batch (0ms network, no API key needed)
+    const localResult = runLocalAttendanceAudit(
+      recordsToReview,
+      employees || [],
+      rawPunchesMapArg,
+      fileNamesArg
+    );
+    setAiAuditResult(localResult);
+
+    // If offline, finish immediately with the full local smart audit report
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setIsAiAuditing(false);
+      return;
+    }
+
+    // 2. Optionally upgrade with Gemini AI in the background when server API key is available
+    setIsAiAuditing(true);
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 35000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 25000);
 
     try {
       const resolvedRules = resolveAttendanceSettings(companySettings);
@@ -1328,59 +1338,16 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         }
       }
 
-      if (!res.ok) {
-        if (data?.error) {
-          throw new Error(String(data.error));
-        }
-        if (res.status === 404) {
-          throw new Error(
-            'مسار خدمة المراجعة الذكية غير متاح على الخادم الحالي (404). يرجى التأكد من نشر الخادم بالكامل.'
-          );
-        }
-        if (res.status === 413) {
-          throw new Error(
-            'حجم ملف حركات البصمة المرسل كبير جداً للمراجعة في طلب واحد (413). يرجى تقسيم الملف والمحاولة مجدداً.'
-          );
-        }
-        if (res.status === 429) {
-          throw new Error(
-            'تم تجاوز الحد المؤقت لطلبات خدمة الذكاء الاصطناعي (429). يرجى الانتظار قليلاً ثم إعادة المحاولة.'
-          );
-        }
-        if (res.status === 502 || res.status === 504) {
-          throw new Error(
-            `انتهت مهلة الاتصال بخدمة المراجعة الذكية (${res.status}). يرجى الضغط على "تشغيل التدقيق" للمحاولة مرة أخرى.`
-          );
-        }
-        if (res.status === 503) {
-          throw new Error(
-            'خدمة المراجعة الذكية غير مفعّلة أو غير متاحة مؤقتاً على الخادم (503).'
-          );
-        }
-        throw new Error(
-          `تعذر إتمام المراجعة الذكية لحركات البصمة (رمز الحالة ${res.status}).`
-        );
+      if (res.ok && data && typeof data === 'object' && Array.isArray(data.anomalies)) {
+        setAiAuditResult({
+          ...(data as AttendanceAuditResult),
+          auditSource: 'ai',
+        });
       }
-
-      if (!data || typeof data !== 'object') {
-        throw new Error(
-          'تم استلام استجابة غير متوقعة من خدمة المراجعة الذكية. يرجى إعادة المحاولة.'
-        );
-      }
-
-      setAiAuditResult(data as AttendanceAuditResult);
-    } catch (err: any) {
-      if (err?.name === 'AbortError') {
-        setAiAuditError(
-          'استغرقت المراجعة الذكية وقتاً أطول من المتوقع (تجاوزت 35 ثانية). يرجى الضغط على "تشغيل التدقيق" للمحاولة مرة أخرى.'
-        );
-      } else if (err instanceof TypeError) {
-        setAiAuditError(
-          'فشل الوصول إلى خادم المراجعة الذكية. يرجى التحقق من اتصال الإنترنت ثم إعادة المحاولة.'
-        );
-      } else {
-        setAiAuditError(err?.message || 'حدث خطأ أثناء المراجعة الذكية.');
-      }
+      // If server key is absent (503), route unavailable (404), rate-limited, or timed out:
+      // keep the instant local smart audit report visible cleanly with no error banner.
+    } catch {
+      // Keep local smart audit report intact on network errors or timeout
     } finally {
       window.clearTimeout(timeoutId);
       setIsAiAuditing(false);

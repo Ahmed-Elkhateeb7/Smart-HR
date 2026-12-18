@@ -1,6 +1,7 @@
 import assert from 'node:assert/strict';
 import {
   buildAttendanceAuditDigest,
+  runLocalAttendanceAudit,
   calculateRotatedShiftNumber,
   deduplicatePunches,
   evaluateAllAttendanceRecords,
@@ -518,6 +519,26 @@ test('12. buildAttendanceAuditDigest prioritizes back-to-back shifts with raw pu
   assert.equal(digest.cases[0].employeeCode, '191');
   assert.equal(digest.cases[0].rawPunches.length, 4);
   assert(digest.cases[0].flags.includes('back_to_back'));
+});
+
+// 13. Local smart auditor runs instantly without API key and catches key anomalies
+test('13. runLocalAttendanceAudit catches back-to-back, missing, abnormal, and overtime anomalies', () => {
+  const emp = makeEmp({ id: 'emp-191', employeeCode: '191', name: 'موظف 191' });
+  const punches = [
+    makePunch('2026-11-06', '20:00', 'in'),
+    makePunch('2026-11-07', '08:00', 'out'),
+    makePunch('2026-11-07', '08:00', 'in'),
+    makePunch('2026-11-07', '16:00', 'out'),
+    makePunch('2026-11-10', '08:05', 'in'),
+  ];
+  const records = pairEmployeePunches(punches, emp, initialShifts, initialCompanySettings);
+  const res = runLocalAttendanceAudit(records, [emp], { '191': punches }, ['1in.xls', '1out.xls']);
+  assert.equal(res.auditSource, 'local');
+  assert.equal(res.analyzed_employees_count, 1);
+  assert.equal(res.analyzed_records_count, records.length);
+  assert(res.anomalies.some((a) => a.category === 'back_to_back'), 'Must detect back-to-back shift');
+  assert(res.anomalies.some((a) => a.category === 'missing_punch'), 'Must detect missing checkout');
+  assert(res.overall_health !== 'clean');
 });
 
 console.log(`\nALL ${passed} ATTENDANCE ENGINE TEST SUITES PASSED!`);

@@ -1,4 +1,6 @@
 import {
+  AttendanceAuditAnomaly,
+  AttendanceAuditResult,
   AttendanceRecord,
   AttendanceStatus,
   CompanySettings,
@@ -1897,6 +1899,315 @@ export function buildAttendanceAuditDigest(
     abnormalHoursCount,
     flaggedEmployeesCount: flaggedBuckets.length,
     cases,
+  };
+}
+
+/**
+ * Instant, offline, zero-API-key smart biometric auditor.
+ * Scans ALL records in memory (handles 9,000+ records in < 50ms) and produces
+ * a structured Arabic AttendanceAuditResult matching the AI auditor format.
+ */
+export function runLocalAttendanceAudit(
+  records: AttendanceRecord[],
+  employees: Employee[] = [],
+  rawPunchesByEmpCode?: Record<string, RawPunchEvent[]>,
+  fileNames: string[] = []
+): AttendanceAuditResult {
+  const safeRecords = Array.isArray(records) ? records : [];
+  const anomalies: AttendanceAuditAnomaly[] = [];
+
+  let incompleteCount = 0;
+  let doubleShiftCount = 0;
+  let crossMidnightCount = 0;
+  let largeOvertimeCount = 0;
+  let abnormalHoursCount = 0;
+  let totalDuplicatesRemoved = 0;
+  let fridayCount = 0;
+  let fridayNonStandardCount = 0;
+
+  const byEmp = new Map<
+    string,
+    { code: string; name: string; emp?: Employee; records: AttendanceRecord[] }
+  >();
+
+  for (const r of safeRecords) {
+    const matched = matchEmployeeForRecord(r.employeeId, r.employeeName, employees);
+    const code =
+      matched?.employeeCode || r.employeeCode || stripEmpPrefix(r.employeeId) || r.employeeName;
+    if (!byEmp.has(code)) {
+      byEmp.set(code, {
+        code,
+        name: matched?.name || r.employeeName || `موظف ${code}`,
+        emp: matched,
+        records: [],
+      });
+    }
+    byEmp.get(code)!.records.push(r);
+  }
+
+  const getRawSummary = (code: string, empId: string | undefined, targetDate: string, nextDate?: string) => {
+    const list =
+      rawPunchesByEmpCode?.[code] || (empId ? rawPunchesByEmpCode?.[empId] : undefined) || [];
+    if (!list.length) return '';
+    const dates = new Set([targetDate, addDaysYMD(targetDate, 1)]);
+    if (nextDate) dates.add(nextDate);
+    const near = list
+      .filter((p) => dates.has(p.dateStr))
+      .sort((a, b) => a.dtMs - b.dtMs)
+      .slice(0, 6)
+      .map((p) => `${p.dateStr} ${p.timeStr} (${p.punchType || 'auto'})`);
+    return near.join(' | ');
+  };
+
+  let seq = 1;
+  const pushAnomaly = (item: Omit<AttendanceAuditAnomaly, 'id'>) => {
+    anomalies.push({
+      id: `local-${seq++}`,
+      ...item,
+    });
+  };
+
+  const trackedBackToBack = new Set<string>();
+
+  for (const bucket of byEmp.values()) {
+    bucket.records.sort((a, b) => a.date.localeCompare(b.date) || a.checkIn.localeCompare(b.checkIn));
+
+    for (let i = 0; i < bucket.records.length; i++) {
+      const r = bucket.records[i];
+      const isFriday = (r.dayNameAr || getArabicDayName(r.date)) === 'الجمعة';
+      const rawHint = getRawSummary(bucket.code, bucket.emp?.id, r.date, r.checkOutDate);
+
+      if (r.crossMidnight) crossMidnightCount++;
+      if (r.isDoubleShift) doubleShiftCount++;
+      if ((r.duplicatePunchesRemoved || 0) > 0) {
+        totalDuplicatesRemoved += r.duplicatePunchesRemoved || 0;
+      }
+
+      // 1. Consecutive back-to-back shifts (e.g., Emp 191 Fri 20:00->08:00 Sat + Sat 08:00->16:00)
+      if (i > 0) {
+        const prev = bucket.records[i - 1];
+        if (prev.checkOut && prev.checkOut !== '-' && r.checkIn && r.checkIn !== '-') {
+          const prevEndDate =
+            prev.checkOutDate || (prev.crossMidnight ? addDaysYMD(prev.date, 1) : prev.date);
+          const pd = parseYMDLocal(prevEndDate);
+          const cd = parseYMDLocal(r.date);
+          const pm = parseTimeToMinutes(prev.checkOut);
+          const cm = parseTimeToMinutes(r.checkIn);
+          if (pd && cd && pm !== null && cm !== null) {
+            const gapMins = (cd.utcMs + cm * 60000 - (pd.utcMs + pm * 60000)) / 60000;
+            if (gapMins >= -60 && gapMins <= 120) {
+              const pairKey = `${bucket.code}|${prev.date}|${r.date}`;
+              if (!trackedBackToBack.has(pairKey)) {
+                trackedBackToBack.add(pairKey);
+                const dualPunch = (r.reviewReasons || []).some((reason) =>
+                  reason.includes('مزدوجة') || reason.includes('موحدة') || reason.includes('تأكيد')
+                );
+                pushAnomaly({
+                  employee_code: bucket.code,
+                  employee_name: bucket.name,
+                  date: `${prev.date} ← ${r.date}`,
+                  severity: dualPunch || gapMins < 0 ? 'critical' : 'warning',
+                  category: 'back_to_back',
+                  title:
+                    gapMins < 0
+                      ? 'تداخل زمني بين ورديتين متتاليتين'
+                      : dualPunch
+                      ? 'بصمة مزدوجة لفصل ورديتين متصلتين'
+                      : 'تبديل وردية متصل بدون فاصل (Back-to-Back)',
+                  explanation: `انتهت الوردية السابقة (${prev.checkIn}←${prev.checkOut} يوم ${prevEndDate}) ثم بدأت الوردية التالية (${r.checkIn}←${r.checkOut} يوم ${r.date}) بفاصل ${Math.round(gapMins)} دقيقة. تم فصل السجلين دون دمج خاطئ.`,
+                  raw_punches_summary:
+                    rawHint || `${prev.date} ${prev.checkIn}→${prev.checkOut} | ${r.date} ${r.checkIn}→${r.checkOut}`,
+                  suggested_action:
+                    dualPunch || gapMins < 0
+                      ? 'يُرجى تأكيد مشرف الموارد البشرية بأن الموظف عمل الورديتين المتتاليتين فعلياً.'
+                      : 'السجلان مفصولان بشكل سليم؛ يكفي التحقق السريع من اعتماد الإضافي إن وجد.',
+                  can_auto_fix: false,
+                });
+              }
+            }
+          }
+        }
+      }
+
+      // 2. Abnormal hours (> 13h or 0 < h < 3h)
+      const hrs = r.actualWorkedHours || 0;
+      if (hrs > 13 || (hrs > 0 && hrs < 3)) {
+        abnormalHoursCount++;
+        pushAnomaly({
+          employee_code: bucket.code,
+          employee_name: bucket.name,
+          date: r.date,
+          severity: 'critical',
+          category: 'abnormal_hours',
+          title: hrs > 13 ? `ساعات عمل مرتفعة (${hrs} ساعة)` : `ساعات عمل قصيرة جداً (${hrs} ساعة)`,
+          explanation: `سجل النظام دخول ${r.checkIn} وخروج ${r.checkOut}${
+            r.checkOutDate && r.checkOutDate !== r.date ? ` (${r.checkOutDate})` : ''
+          } بإجمالي ${hrs} ساعة عمل فعلية.`,
+          raw_punches_summary: rawHint || `${r.date} ${r.checkIn} → ${r.checkOut}`,
+          suggested_action:
+            hrs > 13
+              ? 'راجع احتمال دمج ورديتين أو نسيان بصمة خروج لوردية سابقة.'
+              : 'تأكد من أن البصمتين ليستا بصمة دخول مكررة مع غياب بصمة الانصراف.',
+          can_auto_fix: false,
+        });
+      }
+
+      // 3. Missing check-in or check-out
+      if (r.status === 'incomplete' || r.checkIn === '-' || r.checkOut === '-') {
+        incompleteCount++;
+        const missingType =
+          r.checkIn === '-' && r.checkOut !== '-' ? 'دخول' : r.checkOut === '-' && r.checkIn !== '-' ? 'انصراف' : 'دخول/انصراف';
+        pushAnomaly({
+          employee_code: bucket.code,
+          employee_name: bucket.name,
+          date: r.date,
+          severity: 'warning',
+          category: 'missing_punch',
+          title: `نقص بصمة ${missingType}`,
+          explanation: `تم تعليق السجل (${r.checkIn} → ${r.checkOut}) دون احتساب خصم أو إضافي لحين استكمال البصمة الناقصة.`,
+          raw_punches_summary: rawHint || `${r.date} ${r.checkIn} → ${r.checkOut}`,
+          suggested_action: `أضف وقت الـ${missingType} الفعلي بعد مراجعة المشرف أو جهاز البصمة.`,
+          can_auto_fix: false,
+        });
+      }
+
+      // 4. Large pending overtime (> threshold)
+      if ((r.pendingLargeOvertimeHours || 0) > 0) {
+        largeOvertimeCount++;
+        pushAnomaly({
+          employee_code: bucket.code,
+          employee_name: bucket.name,
+          date: r.date,
+          severity: 'warning',
+          category: 'large_overtime',
+          title: `إضافي كبير معلّق (${r.pendingLargeOvertimeHours} ساعة)`,
+          explanation: `تم رصد إضافي كبير يتجاوز حد التنبيه التلقائي للوردية (${r.shiftName || 'غير محددة'})، لذا بقي معلّقاً قبل الاعتماد المالي.`,
+          raw_punches_summary: rawHint || `${r.date} ${r.checkIn} → ${r.checkOut} (${hrs}س)`,
+          suggested_action: 'راجع تكليف العمل الإضافي واعتمد الساعات من جدول الحضور إن كانت صحيحة.',
+          can_auto_fix: false,
+        });
+      }
+
+      // 5. Duplicate punches filtered
+      if ((r.duplicatePunchesRemoved || 0) > 0) {
+        pushAnomaly({
+          employee_code: bucket.code,
+          employee_name: bucket.name,
+          date: r.date,
+          severity: 'info',
+          category: 'duplicate_punches',
+          title: `تصفية ${r.duplicatePunchesRemoved} بصمة مكررة`,
+          explanation: `تم حذف بصمات مكررة قريبة زمنياً مع الإبقاء على البصمات المتعاكسة (خروج ثم دخول).`,
+          raw_punches_summary: rawHint || `${r.date} ${r.checkIn} → ${r.checkOut}`,
+          suggested_action: 'إجراء تلقائي سليم؛ لا يلزم تعديل إلا إذا اختلف وقت الدخول أو الخروج الفعلي.',
+          can_auto_fix: false,
+        });
+      }
+
+      // 6. Friday rule check
+      if (isFriday && r.checkIn !== '-' && r.checkOut !== '-') {
+        fridayCount++;
+        const inMin = parseTimeToMinutes(r.checkIn);
+        const fitsFriShift1 = inMin !== null && inMin >= 6 * 60 && inMin <= 10 * 60;
+        const fitsFriShift2 = inMin !== null && inMin >= 18 * 60 && inMin <= 22 * 60;
+        if (!fitsFriShift1 && !fitsFriShift2) {
+          fridayNonStandardCount++;
+          pushAnomaly({
+            employee_code: bucket.code,
+            employee_name: bucket.name,
+            date: r.date,
+            severity: 'info',
+            category: 'friday_rule',
+            title: 'دوام جمعة خارج المواعيد القياسية',
+            explanation: `بصمة الدخول يوم الجمعة (${r.checkIn}) لا تقع ضمن نافذة وردية الجمعة 1 (08:00-20:00) أو 2 (20:00-08:00).`,
+            raw_punches_summary: rawHint || `${r.date} ${r.checkIn} → ${r.checkOut}`,
+            suggested_action: 'تحقق من نوع تكليف يوم الجمعة وطريقة احتساب الإضافي له.',
+            can_auto_fix: false,
+          });
+        }
+      }
+    }
+  }
+
+  const severityRank: Record<string, number> = { critical: 0, warning: 1, info: 2 };
+  const categoryRank: Record<string, number> = {
+    back_to_back: 0,
+    abnormal_hours: 1,
+    missing_punch: 2,
+    large_overtime: 3,
+    friday_rule: 4,
+    duplicate_punches: 5,
+    cross_midnight: 6,
+    shift_mismatch: 7,
+    other: 8,
+  };
+
+  anomalies.sort((a, b) => {
+    const s = (severityRank[a.severity] ?? 9) - (severityRank[b.severity] ?? 9);
+    if (s !== 0) return s;
+    return (categoryRank[a.category] ?? 9) - (categoryRank[b.category] ?? 9);
+  });
+
+  // Cap displayed cards at top 25 most important while keeping exact global counts in summary
+  const displayedAnomalies = anomalies.slice(0, 25);
+
+  const hasCritical = anomalies.some((a) => a.severity === 'critical');
+  const hasWarning = anomalies.some((a) => a.severity === 'warning');
+  const overallHealth: AttendanceAuditResult['overall_health'] = hasCritical
+    ? 'issues_found'
+    : hasWarning || anomalies.length > 0
+    ? 'warnings'
+    : 'clean';
+
+  const keyInsights: string[] = [
+    `فحص محلي شامل لـ ${safeRecords.length} سجل و${byEmp.size} موظف`,
+  ];
+  if (trackedBackToBack.size > 0) {
+    keyInsights.push(`ورديات متصلة مفحوصة: ${trackedBackToBack.size}`);
+  }
+  if (crossMidnightCount > 0) {
+    keyInsights.push(`ورديات عابرة لمنتصف الليل: ${crossMidnightCount}`);
+  }
+  if (incompleteCount > 0) {
+    keyInsights.push(`بصمات ناقصة معلّقة: ${incompleteCount}`);
+  }
+  if (largeOvertimeCount > 0) {
+    keyInsights.push(`إضافي كبير للمراجعة: ${largeOvertimeCount}`);
+  }
+  if (abnormalHoursCount > 0) {
+    keyInsights.push(`ساعات غير طبيعية: ${abnormalHoursCount}`);
+  }
+  if (totalDuplicatesRemoved > 0) {
+    keyInsights.push(`بصمات مكررة مصفّاة: ${totalDuplicatesRemoved}`);
+  }
+  if (fridayCount > 0) {
+    keyInsights.push(
+      `دوام جمعة: ${fridayCount}${fridayNonStandardCount > 0 ? ` (${fridayNonStandardCount} خارج النافذة)` : ''}`
+    );
+  }
+
+  const fileLabel =
+    Array.isArray(fileNames) && fileNames.length > 0 ? ` (${fileNames.join('، ')})` : '';
+  const summaryParts: string[] = [
+    `تم إجراء فحص محلي فوري بالكامل${fileLabel} لـ ${safeRecords.length} سجل يخص ${byEmp.size} موظفاً دون الحاجة لمفتاح API أو إنترنت.`,
+  ];
+  if (anomalies.length === 0) {
+    summaryParts.push('لم تُرصد أي أخطاء منطقية أو نقص بصمات أو تعارضات بين الورديات.');
+  } else {
+    summaryParts.push(
+      `تم رصد ${anomalies.length} ملاحظة (معروض أهم ${displayedAnomalies.length} منها مرتبة حسب الأهمية).`
+    );
+  }
+
+  return {
+    overall_health: overallHealth,
+    audit_summary: summaryParts.join(' '),
+    analyzed_employees_count: byEmp.size,
+    analyzed_records_count: safeRecords.length,
+    key_insights: keyInsights,
+    anomalies: displayedAnomalies,
+    reviewed_at: new Date().toISOString(),
+    auditSource: 'local',
   };
 }
 

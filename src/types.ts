@@ -163,6 +163,7 @@ export interface AttendanceAuditResult {
   key_insights: string[];
   anomalies: AttendanceAuditAnomaly[];
   reviewed_at: string;
+  auditSource?: 'local' | 'ai';
 }
 
 export interface Shift {
