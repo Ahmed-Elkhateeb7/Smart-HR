@@ -74,7 +74,9 @@ import {
   saveTrainingNominations,
   saveBiometricDevices,
   saveBiometricLogs,
-  saveBiometricSettings
+  saveBiometricSettings,
+  isAttendanceStoredInOverflow,
+  loadAttendanceFromOverflow
 } from './utils/storage';
 import {
   aggregateMonthlyAttendanceOvertime,
@@ -150,9 +152,37 @@ export default function App() {
   const [biometricLogs, setBiometricLogs] = useState<BiometricPunchLog[]>(initialLoaded.biometricLogs || initialBiometricLogs);
   const [biometricSettings, setBiometricSettings] = useState<BiometricSyncSettings>(initialLoaded.biometricSettings || initialBiometricSettings);
 
+  // Guard persistence until IndexedDB overflow attendance data finishes hydrating
+  const [isHydratingAttendance, setIsHydratingAttendance] = useState<boolean>(() =>
+    isAttendanceStoredInOverflow()
+  );
+
+  useEffect(() => {
+    if (!isHydratingAttendance) return;
+    let cancelled = false;
+    loadAttendanceFromOverflow()
+      .then((records) => {
+        if (cancelled) return;
+        if (Array.isArray(records)) {
+          setAttendanceRecords(records);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setIsHydratingAttendance(false);
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [isHydratingAttendance]);
+
   // Auto-persist state changes
   useEffect(() => { saveEmployees(employees); }, [employees]);
-  useEffect(() => { saveAttendanceRecords(attendanceRecords); }, [attendanceRecords]);
+  useEffect(() => {
+    if (isHydratingAttendance) return;
+    saveAttendanceRecords(attendanceRecords);
+  }, [attendanceRecords, isHydratingAttendance]);
   useEffect(() => { savePayrollRecords(payrollRecords); }, [payrollRecords]);
   useEffect(() => { saveLoans(loans); }, [loans]);
   useEffect(() => { saveAssets(assets); }, [assets]);

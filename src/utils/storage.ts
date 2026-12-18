@@ -54,6 +54,138 @@ export const STORAGE_KEYS = {
   BIOMETRIC_SETTINGS: 'hr_app_biometric_settings_v1',
 };
 
+const ATTENDANCE_MODE_KEY = 'hr_app_attendance_storage_mode';
+const OVERFLOW_DB_NAME = 'hr_app_overflow_db';
+const OVERFLOW_STORE_NAME = 'kv';
+const OVERFLOW_DB_VERSION = 1;
+
+function isQuotaExceededError(error: unknown): boolean {
+  if (!error || typeof error !== 'object') return false;
+  const err = error as { name?: string; code?: number; message?: string };
+  return (
+    err.name === 'QuotaExceededError' ||
+    err.name === 'NS_ERROR_DOM_QUOTA_REACHED' ||
+    err.code === 22 ||
+    err.code === 1014 ||
+    (typeof err.message === 'string' && err.message.toLowerCase().includes('quota'))
+  );
+}
+
+function openOverflowDB(): Promise<IDBDatabase | null> {
+  if (typeof indexedDB === 'undefined') return Promise.resolve(null);
+  return new Promise((resolve) => {
+    try {
+      const request = indexedDB.open(OVERFLOW_DB_NAME, OVERFLOW_DB_VERSION);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(OVERFLOW_STORE_NAME)) {
+          db.createObjectStore(OVERFLOW_STORE_NAME);
+        }
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => {
+        console.error('Error opening IndexedDB overflow store:', request.error);
+        resolve(null);
+      };
+    } catch (error) {
+      console.error('IndexedDB unavailable:', error);
+      resolve(null);
+    }
+  });
+}
+
+async function writeOverflowKey(key: string, value: unknown): Promise<boolean> {
+  const db = await openOverflowDB();
+  if (!db) return false;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(OVERFLOW_STORE_NAME, 'readwrite');
+      const store = tx.objectStore(OVERFLOW_STORE_NAME);
+      store.put(value, key);
+      tx.oncomplete = () => {
+        db.close();
+        resolve(true);
+      };
+      tx.onerror = () => {
+        console.error(`Error writing key ${key} to IndexedDB:`, tx.error);
+        db.close();
+        resolve(false);
+      };
+      tx.onabort = () => {
+        db.close();
+        resolve(false);
+      };
+    } catch (error) {
+      console.error(`Error transacting key ${key} in IndexedDB:`, error);
+      db.close();
+      resolve(false);
+    }
+  });
+}
+
+async function readOverflowKey<T>(key: string): Promise<T | null> {
+  const db = await openOverflowDB();
+  if (!db) return null;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(OVERFLOW_STORE_NAME, 'readonly');
+      const store = tx.objectStore(OVERFLOW_STORE_NAME);
+      const req = store.get(key);
+      req.onsuccess = () => {
+        db.close();
+        resolve(req.result !== undefined && req.result !== null ? (req.result as T) : null);
+      };
+      req.onerror = () => {
+        console.error(`Error reading key ${key} from IndexedDB:`, req.error);
+        db.close();
+        resolve(null);
+      };
+    } catch (error) {
+      console.error(`Error reading key ${key} from IndexedDB:`, error);
+      db.close();
+      resolve(null);
+    }
+  });
+}
+
+async function deleteOverflowKey(key: string): Promise<void> {
+  const db = await openOverflowDB();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(OVERFLOW_STORE_NAME, 'readwrite');
+      tx.objectStore(OVERFLOW_STORE_NAME).delete(key);
+      tx.oncomplete = () => {
+        db.close();
+        resolve();
+      };
+      tx.onerror = () => {
+        db.close();
+        resolve();
+      };
+    } catch {
+      db.close();
+      resolve();
+    }
+  });
+}
+
+export function isAttendanceStoredInOverflow(): boolean {
+  try {
+    return localStorage.getItem(ATTENDANCE_MODE_KEY) === 'indexeddb';
+  } catch {
+    return false;
+  }
+}
+
+export async function loadAttendanceFromOverflow(): Promise<AttendanceRecord[] | null> {
+  const data = await readOverflowKey<AttendanceRecord[]>(STORAGE_KEYS.ATTENDANCE);
+  return Array.isArray(data) ? data : null;
+}
+
+// Track latest attendance snapshot so rapid saves stay ordered in IndexedDB
+let latestAttendanceWriteSeq = 0;
+
 // Safe JSON parser
 function safeParse<T>(key: string, fallback: T): T {
   try {
@@ -72,6 +204,10 @@ function safeSave(key: string, data: any): void {
   try {
     localStorage.setItem(key, JSON.stringify(data));
   } catch (error) {
+    if (isQuotaExceededError(error)) {
+      void writeOverflowKey(key, data);
+      return;
+    }
     console.error(`Error saving key ${key} to localStorage:`, error);
   }
 }
@@ -155,7 +291,9 @@ export function loadAllState() {
 
   return {
     employees: deduplicateEmployees(loadedEmps),
-    attendanceRecords: safeParse<AttendanceRecord[]>(STORAGE_KEYS.ATTENDANCE, initialAttendanceRecords),
+    attendanceRecords: isAttendanceStoredInOverflow()
+      ? []
+      : safeParse<AttendanceRecord[]>(STORAGE_KEYS.ATTENDANCE, initialAttendanceRecords),
     payrollRecords: safeParse<PayrollRecord[]>(STORAGE_KEYS.PAYROLL, initialPayrollRecords),
     loans: safeParse<Loan[]>(STORAGE_KEYS.LOANS, initialLoans),
     assets: safeParse<Asset[]>(STORAGE_KEYS.ASSETS, initialAssets),
@@ -196,7 +334,51 @@ export function saveKpiSettings(settings: KpiSettings) {
 }
 
 export function saveAttendanceRecords(records: AttendanceRecord[]) {
-  safeSave(STORAGE_KEYS.ATTENDANCE, records);
+  const safeRecords = Array.isArray(records) ? records : [];
+  const writeSeq = ++latestAttendanceWriteSeq;
+
+  let serialized: string;
+  try {
+    serialized = JSON.stringify(safeRecords);
+  } catch (error) {
+    console.error('Error serializing attendance records:', error);
+    return;
+  }
+
+  // Approximate UTF-16 byte size; keep large datasets (> ~2.5 MB) in IndexedDB so localStorage stays fast and has headroom for other tables
+  const approxBytes = serialized.length * 2;
+  const LOCAL_STORAGE_ATTENDANCE_LIMIT_BYTES = 2.5 * 1024 * 1024;
+
+  const persistToOverflow = () => {
+    void writeOverflowKey(STORAGE_KEYS.ATTENDANCE, safeRecords).then((ok) => {
+      if (!ok || writeSeq !== latestAttendanceWriteSeq) return;
+      try {
+        localStorage.setItem(ATTENDANCE_MODE_KEY, 'indexeddb');
+        localStorage.removeItem(STORAGE_KEYS.ATTENDANCE);
+      } catch {
+        // Ignore if localStorage cannot update mode marker
+      }
+    });
+  };
+
+  if (approxBytes > LOCAL_STORAGE_ATTENDANCE_LIMIT_BYTES) {
+    persistToOverflow();
+    return;
+  }
+
+  try {
+    localStorage.setItem(STORAGE_KEYS.ATTENDANCE, serialized);
+    if (localStorage.getItem(ATTENDANCE_MODE_KEY) === 'indexeddb') {
+      localStorage.removeItem(ATTENDANCE_MODE_KEY);
+      void deleteOverflowKey(STORAGE_KEYS.ATTENDANCE);
+    }
+  } catch (error) {
+    if (isQuotaExceededError(error)) {
+      persistToOverflow();
+      return;
+    }
+    console.error(`Error saving key ${STORAGE_KEYS.ATTENDANCE} to localStorage:`, error);
+  }
 }
 
 export function savePayrollRecords(records: PayrollRecord[]) {
@@ -423,4 +605,6 @@ export function clearAllStorage() {
   Object.values(STORAGE_KEYS).forEach((key) => {
     localStorage.removeItem(key);
   });
+  localStorage.removeItem(ATTENDANCE_MODE_KEY);
+  void deleteOverflowKey(STORAGE_KEYS.ATTENDANCE);
 }

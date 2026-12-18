@@ -556,136 +556,151 @@ ${jobDescriptionText}
         });
       }
 
-      const systemInstruction = `أنت مدقق موارد بشرية وأنظمة بصمة خبير جداً (Senior HR Biometric Attendance Auditor).
-مهمتك: مراجعة حركات البصمة الخام (in/out/auto) ومقارنتها بالسجلات التي حسبها النظام، واكتشاف أي أخطاء منطقية خفية أو حالات معقدة أو غير طبيعية وتقديم شرح عربي واضح وحل عملي دقيق لكل حالة (مثل المراجعة الدقيقة للخبير البشري).
+      const compactCases = (Array.isArray(digest.cases) ? digest.cases : [])
+        .slice(0, 8)
+        .map((c: any) => {
+          const recs = (Array.isArray(c.computedRecords) ? c.computedRecords : [])
+            .slice(0, 6)
+            .map((r: any) => {
+              const tags: string[] = [];
+              if (r.isDoubleShift) tags.push('متصل');
+              if (r.crossMidnight) tags.push('عابر_ليل');
+              if (r.delayMinutes > 0) tags.push(`تأخير:${r.delayMinutes}د`);
+              if (r.earlyLeaveMinutes > 0) tags.push(`مبكر:${r.earlyLeaveMinutes}د`);
+              if (r.pendingLargeOvertimeHours > 0) tags.push(`إضافي_معلق:${r.pendingLargeOvertimeHours}س`);
+              if (r.duplicatePunchesRemoved > 0) tags.push(`مكرر:${r.duplicatePunchesRemoved}`);
+              if (r.reviewReasons?.length) tags.push(r.reviewReasons.slice(0, 2).join('/'));
+              return `${r.date}(${r.dayNameAr}) ${r.checkIn}->${r.checkOut}${r.checkOutDate && r.checkOutDate !== r.date ? `(${r.checkOutDate})` : ''} ${r.actualWorkedHours || 0}س [${r.status}]${tags.length ? ' ' + tags.join(' ') : ''}`;
+            });
+          return `موظف ${c.employeeCode} (${c.employeeName}) أعلام:[${(c.flags || []).join(',')}]\n  خام: ${(c.rawPunches || []).slice(0, 16).join(' | ') || 'غير مرفق'}\n  سجلات: ${recs.join(' || ')}`;
+        })
+        .join('\n');
 
-قواعد العمل والورديات الرسمية في الشركة:
-1. الأيام العادية (السبت إلى الخميس):
-   - الوردية 1: 08:00 إلى 16:00 (8 ساعات)
-   - الوردية 2: 16:00 إلى 23:00 (7 ساعات)
-   - الوردية 3: 23:00 إلى 08:00 صباح اليوم التالي (9 ساعات، عابرة لمنتصف الليل وتُسجَّل بتاريخ يوم الدخول مع checkOutDate في اليوم التالي)
-2. يوم الجمعة (نظام خاص، ورديتان × 12 ساعة):
-   - وردية الجمعة 1: 08:00 إلى 20:00
-   - وردية الجمعة 2: 20:00 إلى 08:00 صباح السبت (عابرة لمنتصف الليل وتُسجَّل بتاريخ الجمعة مع checkOutDate يوم السبت)
-3. التدوير الأسبوعي (الأسبوع يبدأ السبت وينتهي الجمعة):
-   - الوردية 3 ← الوردية 2 ← الوردية 1 ← الوردية 3
-   - أهلية الجمعة: موظف الوردية 1 يعمل جمعة 2 (20:00-08:00)، موظف الوردية 2 يعمل جمعة 1 (08:00-20:00).
-4. حالات حرجة يجب الانتباه لها بدقة:
-   - تبديل الوردية المتصل بدون فاصل (Back-to-Back / Double Shift): مثال شهير جداً هو موظف اشتغل الجمعة وردية 2 (20:00←08:00 السبت) ثم عمل مباشرة وردية السبت 1 (08:00←16:00). تأكد أن الخروج الساعة 08:00 أُغلق به سجل الجمعة، وأن الدخول 08:00 فُتح به سجل السبت حتى 16:00 دون حذف أو دمج خاطئ.
-   - البصمة المزدوجة (Single turnaround punch): عندما لا يحتوي الملف الخام على عمود in/out فتُستخدم بصمة 08:00 لإغلاق وردية الليل وفتح وردية الصباح معاً — يجب توضيحها بوضوح وطلب تأكيد HR.
-   - البصمات المكررة خلال دقائق (double tap) vs بصمتين متعاكستين (out ثم in) لا يجوز حذفهما.
-   - نقص بصمة دخول أو خروج ("غير مسجل تعبئة") وساعات غير طبيعية (> 13 ساعة أو < 3 ساعات) أو إضافي كبير معلّق للمراجعة.
+      const systemInstruction = `أنت مدقق موارد بشرية وأنظمة بصمة خبير.
+قواعد الورديات:
+- السبت-الخميس: وردية1 (08:00-16:00)، وردية2 (16:00-23:00)، وردية3 (23:00-08:00 اليوم التالي).
+- الجمعة: وردية1 (08:00-20:00)، وردية2 (20:00-08:00 السبت).
+- التدوير الأسبوعي: 3 ← 2 ← 1 ← 3.
+ركّز على الحالات الحرجة فقط: تبديل متصل بدون فاصل (Back-to-Back مثل الجمعة 20:00←08:00 السبت ثم 08:00←16:00)، البصمة المزدوجة 08:00، نقص البصمات، التكرار، الساعات غير الطبيعية (>13س أو <3س)، والإضافي الكبير المعلّق.
+اكتب بالعربية المختصرة جداً والمهنية (بحد أقصى 8 حالات مرتبة من الأهم للأقل، وجملة أو جملتين لكل شرح). اجعل can_auto_fix=true فقط عند وجود تصحيح مؤكد مباشرة من البصمات الخام.`;
 
-تعليمات المخرجات:
-- التزم التزاماً تاماً بالهيكل JSON المطلوب.
-- اكتب كل الشروحات والملخصات باللغة العربية المهنية المختصرة والواضحة جداً.
-- اجعل can_auto_fix = true فقط عندما يكون لديك تصحيح زمني مؤكد ومباشر من حركات البصمة الخام (مع تعبئة fix_patch بدقة بصيغة YYYY-MM-DD و HH:MM). وإلا اجعل can_auto_fix = false.
-- لا تكرر الحالات السليمة بلا داعي؛ ركّز على الحالات ذات القيمة الفعلية للمراجع (بحد أقصى 12 حالة مرتبة من الأهم إلى الأقل أهمية، واشرح كل حالة باختصار دقيق ومباشر).
-- إذا كانت البيانات سليمة تماماً ولا توجد أخطاء منطقية، اجعل overall_health = "clean" و anomalies = [].`;
+      const payloadText = `ملفات: ${Array.isArray(fileNames) && fileNames.length > 0 ? fileNames.join('، ') : 'الجدول الحالي'}
+${rulesSummary ? `إعدادات: ${rulesSummary}\n` : ''}إحصائيات: ${digest.totalRecords ?? 0} سجل | ${digest.totalEmployees ?? 0} موظف | ${digest.totalRawPunches ?? 0} بصمة خام | مكرر محذوف:${digest.totalDuplicatesRemoved ?? 0} | ناقص:${digest.incompleteCount ?? 0} | متصل:${digest.doubleShiftCount ?? 0} | عابر ليل:${digest.crossMidnightCount ?? 0} | إضافي معلق:${digest.largeOvertimeCount ?? 0} | غير طبيعي:${digest.abnormalHoursCount ?? 0} | موظفون مرصودون:${digest.flaggedEmployeesCount ?? 0}
 
-      const payloadText = `ملفات الحضور المرفوعة: ${Array.isArray(fileNames) && fileNames.length > 0 ? fileNames.join('، ') : 'بيانات الجدول الحالي'}
-${rulesSummary ? `إعدادات إضافية:\n${rulesSummary}\n` : ''}
-الإحصائيات العامة:
-- إجمالي السجلات المحسوبة: ${digest.totalRecords ?? 0}
-- إجمالي الموظفين: ${digest.totalEmployees ?? 0}
-- إجمالي حركات البصمة الخام: ${digest.totalRawPunches ?? 0}
-- البصمات المكررة المصفّاة: ${digest.totalDuplicatesRemoved ?? 0}
-- سجلات ناقصة البصمة: ${digest.incompleteCount ?? 0}
-- ورديات متصلة / مزدوجة (Back-to-Back): ${digest.doubleShiftCount ?? 0}
-- ورديات عابرة لمنتصف الليل: ${digest.crossMidnightCount ?? 0}
-- إضافي كبير معلّق للمراجعة: ${digest.largeOvertimeCount ?? 0}
-- ساعات غير طبيعية (>13 أو <3 س): ${digest.abnormalHoursCount ?? 0}
-- عدد الموظفين المحددين للمراجعة: ${digest.flaggedEmployeesCount ?? 0}
+الحالات ذات الأولوية:
+${compactCases}`;
 
-الحالات التفصيلية (بصمات خام + السجلات الناتجة):
-${JSON.stringify(digest.cases || [])}`;
-
-      const interaction = await ai.interactions.create({
-        model: 'gemini-helium',
-        system_instruction: systemInstruction,
-        input: payloadText,
-        store: false,
-        generation_config: {
-          thinking_level: 'low',
-        },
-        response_format: {
-          type: 'text',
-          mime_type: 'application/json',
-          schema: {
-            type: 'object',
-            properties: {
-              overall_health: {
-                type: 'string',
-                enum: ['clean', 'warnings', 'issues_found'],
-              },
-              audit_summary: { type: 'string' },
-              key_insights: {
-                type: 'array',
-                items: { type: 'string' },
-              },
-              anomalies: {
-                type: 'array',
-                items: {
-                  type: 'object',
-                  properties: {
-                    id: { type: 'string' },
-                    employee_code: { type: 'string' },
-                    employee_name: { type: 'string' },
-                    date: { type: 'string' },
-                    severity: { type: 'string', enum: ['info', 'warning', 'critical'] },
-                    category: {
-                      type: 'string',
-                      enum: [
-                        'back_to_back',
-                        'cross_midnight',
-                        'duplicate_punches',
-                        'missing_punch',
-                        'shift_mismatch',
-                        'abnormal_hours',
-                        'large_overtime',
-                        'friday_rule',
-                        'other',
-                      ],
-                    },
-                    title: { type: 'string' },
-                    explanation: { type: 'string' },
-                    raw_punches_summary: { type: 'string' },
-                    suggested_action: { type: 'string' },
-                    can_auto_fix: { type: 'boolean' },
-                    fix_patch: {
-                      type: 'object',
-                      properties: {
-                        action: { type: 'string', enum: ['update', 'add', 'delete'] },
-                        target_date: { type: 'string' },
-                        check_in: { type: 'string' },
-                        check_out: { type: 'string' },
-                        check_out_date: { type: 'string' },
-                        shift_name: { type: 'string' },
-                        note: { type: 'string' },
+      const createInteraction = (model: string, thinkingLevel: 'minimal' | 'low') =>
+        ai.interactions.create({
+          model,
+          system_instruction: systemInstruction,
+          input: payloadText,
+          store: false,
+          generation_config: {
+            thinking_level: thinkingLevel,
+          },
+          response_format: {
+            type: 'text',
+            mime_type: 'application/json',
+            schema: {
+              type: 'object',
+              properties: {
+                overall_health: {
+                  type: 'string',
+                  enum: ['clean', 'warnings', 'issues_found'],
+                },
+                audit_summary: { type: 'string' },
+                key_insights: {
+                  type: 'array',
+                  items: { type: 'string' },
+                },
+                anomalies: {
+                  type: 'array',
+                  items: {
+                    type: 'object',
+                    properties: {
+                      id: { type: 'string' },
+                      employee_code: { type: 'string' },
+                      employee_name: { type: 'string' },
+                      date: { type: 'string' },
+                      severity: { type: 'string', enum: ['info', 'warning', 'critical'] },
+                      category: {
+                        type: 'string',
+                        enum: [
+                          'back_to_back',
+                          'cross_midnight',
+                          'duplicate_punches',
+                          'missing_punch',
+                          'shift_mismatch',
+                          'abnormal_hours',
+                          'large_overtime',
+                          'friday_rule',
+                          'other',
+                        ],
                       },
-                      required: ['action', 'target_date', 'check_in', 'check_out', 'note'],
+                      title: { type: 'string' },
+                      explanation: { type: 'string' },
+                      raw_punches_summary: { type: 'string' },
+                      suggested_action: { type: 'string' },
+                      can_auto_fix: { type: 'boolean' },
+                      fix_patch: {
+                        type: 'object',
+                        properties: {
+                          action: { type: 'string', enum: ['update', 'add', 'delete'] },
+                          target_date: { type: 'string' },
+                          check_in: { type: 'string' },
+                          check_out: { type: 'string' },
+                          check_out_date: { type: 'string' },
+                          shift_name: { type: 'string' },
+                          note: { type: 'string' },
+                        },
+                        required: ['action', 'target_date', 'check_in', 'check_out', 'note'],
+                      },
                     },
+                    required: [
+                      'id',
+                      'employee_code',
+                      'employee_name',
+                      'date',
+                      'severity',
+                      'category',
+                      'title',
+                      'explanation',
+                      'raw_punches_summary',
+                      'suggested_action',
+                      'can_auto_fix',
+                    ],
                   },
-                  required: [
-                    'id',
-                    'employee_code',
-                    'employee_name',
-                    'date',
-                    'severity',
-                    'category',
-                    'title',
-                    'explanation',
-                    'raw_punches_summary',
-                    'suggested_action',
-                    'can_auto_fix',
-                  ],
                 },
               },
+              required: ['overall_health', 'audit_summary', 'key_insights', 'anomalies'],
             },
-            required: ['overall_health', 'audit_summary', 'key_insights', 'anomalies'],
           },
-        },
-      });
+        });
+
+      const timeoutPromise = new Promise<never>((_, reject) =>
+        setTimeout(() => {
+          const err = new Error('timeout');
+          err.name = 'AbortError';
+          reject(err);
+        }, 25000)
+      );
+
+      let interaction: any;
+      try {
+        interaction = await Promise.race([
+          createInteraction('gemini-3.5-flash-lite', 'minimal'),
+          timeoutPromise,
+        ]);
+      } catch (primaryErr: any) {
+        if (primaryErr?.name === 'AbortError') {
+          throw primaryErr;
+        }
+        interaction = await Promise.race([
+          createInteraction('gemini-helium', 'minimal'),
+          timeoutPromise,
+        ]);
+      }
 
       const rawText = interaction.output_text?.trim() || '';
       if (!rawText) {

@@ -38,6 +38,7 @@ import {
   validateAndProcessPunch
 } from '../../utils/geofence';
 import { getTodayDateString, fixAttendanceRecord } from '../AttendanceView';
+import { isAttendanceStoredInOverflow, saveAttendanceRecords } from '../../utils/storage';
 
 interface MobileAttendanceViewProps {
   employees: Employee[];
@@ -288,26 +289,28 @@ export const MobileAttendanceView: React.FC<MobileAttendanceViewProps> = ({
 
       const fixed = fixAttendanceRecord(recordToSave, shifts);
 
-      // Direct persistent save to ensure instant appearance in AttendanceView
-      try {
-        const stored = localStorage.getItem('hr_app_attendance_v1');
-        let currentRecords: AttendanceRecord[] = stored ? JSON.parse(stored) : [];
-        if (!Array.isArray(currentRecords)) currentRecords = [];
-        const idx = currentRecords.findIndex(
-          (r) =>
-            r.id === fixed.id ||
-            (r.date === fixed.date &&
-              (r.employeeId === fixed.employeeId ||
-                r.employeeName === fixed.employeeName ||
-                (fixed.employeeId && r.employeeId?.replace('emp-dat-', '') === fixed.employeeId)))
-        );
-        if (idx >= 0) {
-          currentRecords[idx] = { ...currentRecords[idx], ...fixed };
-        } else {
-          currentRecords = [fixed, ...currentRecords];
-        }
-        localStorage.setItem('hr_app_attendance_v1', JSON.stringify(currentRecords));
-      } catch {}
+      // Direct persistent save when stored in localStorage (overflow mode persists via parent state -> IndexedDB)
+      if (!isAttendanceStoredInOverflow()) {
+        try {
+          const stored = localStorage.getItem('hr_app_attendance_v1');
+          let currentRecords: AttendanceRecord[] = stored ? JSON.parse(stored) : [];
+          if (!Array.isArray(currentRecords)) currentRecords = [];
+          const idx = currentRecords.findIndex(
+            (r) =>
+              r.id === fixed.id ||
+              (r.date === fixed.date &&
+                (r.employeeId === fixed.employeeId ||
+                  r.employeeName === fixed.employeeName ||
+                  (fixed.employeeId && r.employeeId?.replace('emp-dat-', '') === fixed.employeeId)))
+          );
+          if (idx >= 0) {
+            currentRecords[idx] = { ...currentRecords[idx], ...fixed };
+          } else {
+            currentRecords = [fixed, ...currentRecords];
+          }
+          saveAttendanceRecords(currentRecords);
+        } catch {}
+      }
 
       if (onUpdateAttendanceRecord) {
         onUpdateAttendanceRecord(fixed);
@@ -347,26 +350,28 @@ export const MobileAttendanceView: React.FC<MobileAttendanceViewProps> = ({
 
       const fixed = fixAttendanceRecord(recordToSave, shifts);
 
-      // Direct persistent save to ensure instant appearance in AttendanceView
-      try {
-        const stored = localStorage.getItem('hr_app_attendance_v1');
-        let currentRecords: AttendanceRecord[] = stored ? JSON.parse(stored) : [];
-        if (!Array.isArray(currentRecords)) currentRecords = [];
-        const idx = currentRecords.findIndex(
-          (r) =>
-            r.id === fixed.id ||
-            (r.date === fixed.date &&
-              (r.employeeId === fixed.employeeId ||
-                r.employeeName === fixed.employeeName ||
-                (fixed.employeeId && r.employeeId?.replace('emp-dat-', '') === fixed.employeeId)))
-        );
-        if (idx >= 0) {
-          currentRecords[idx] = { ...currentRecords[idx], ...fixed };
-        } else {
-          currentRecords = [fixed, ...currentRecords];
-        }
-        localStorage.setItem('hr_app_attendance_v1', JSON.stringify(currentRecords));
-      } catch {}
+      // Direct persistent save when stored in localStorage (overflow mode persists via parent state -> IndexedDB)
+      if (!isAttendanceStoredInOverflow()) {
+        try {
+          const stored = localStorage.getItem('hr_app_attendance_v1');
+          let currentRecords: AttendanceRecord[] = stored ? JSON.parse(stored) : [];
+          if (!Array.isArray(currentRecords)) currentRecords = [];
+          const idx = currentRecords.findIndex(
+            (r) =>
+              r.id === fixed.id ||
+              (r.date === fixed.date &&
+                (r.employeeId === fixed.employeeId ||
+                  r.employeeName === fixed.employeeName ||
+                  (fixed.employeeId && r.employeeId?.replace('emp-dat-', '') === fixed.employeeId)))
+          );
+          if (idx >= 0) {
+            currentRecords[idx] = { ...currentRecords[idx], ...fixed };
+          } else {
+            currentRecords = [fixed, ...currentRecords];
+          }
+          saveAttendanceRecords(currentRecords);
+        } catch {}
+      }
 
       if (onAddAttendanceRecord) {
         onAddAttendanceRecord(fixed);

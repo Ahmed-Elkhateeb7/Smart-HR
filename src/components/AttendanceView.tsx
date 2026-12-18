@@ -83,6 +83,7 @@ import { BiometricBridgeModal } from './biometric/BiometricBridgeModal';
 import { BiometricDevicesTab } from './biometric/BiometricDevicesTab';
 import { BiometricLogsTab } from './biometric/BiometricLogsTab';
 import { AttendanceAiAuditPanel } from './AttendanceAiAuditPanel';
+import { saveAttendanceRecords } from '../utils/storage';
 
 export const getTodayDateString = (): string => {
   const d = new Date();
@@ -1294,7 +1295,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     setAppliedFixIds([]);
 
     const controller = new AbortController();
-    const timeoutId = window.setTimeout(() => controller.abort(), 58000);
+    const timeoutId = window.setTimeout(() => controller.abort(), 35000);
 
     try {
       const resolvedRules = resolveAttendanceSettings(companySettings);
@@ -1302,7 +1303,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         recordsToReview,
         employees || [],
         rawPunchesMapArg,
-        10
+        8
       );
       const rulesSummary = `سماح التأخير: ${resolvedRules.checkInGraceMinutes} د | سماح الانصراف المبكر: ${resolvedRules.earlyLeaveGraceMinutes} د | نافذة إزالة التكرار: ${resolvedRules.duplicatePunchWindowMinutes} د | تنبيه الإضافي الكبير: ${resolvedRules.largeOvertimeAlertHours} س | نظام إضافي الجمعة: ${resolvedRules.fridayOvertimeMode}`;
 
@@ -1371,7 +1372,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     } catch (err: any) {
       if (err?.name === 'AbortError') {
         setAiAuditError(
-          'استغرقت المراجعة الذكية وقتاً أطول من المتوقع (تجاوزت 58 ثانية). يرجى الضغط على "تشغيل التدقيق" للمحاولة مرة أخرى.'
+          'استغرقت المراجعة الذكية وقتاً أطول من المتوقع (تجاوزت 35 ثانية). يرجى الضغط على "تشغيل التدقيق" للمحاولة مرة أخرى.'
         );
       } else if (err instanceof TypeError) {
         setAiAuditError(
@@ -1476,9 +1477,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       companySettings
     );
 
-    try {
-      localStorage.setItem('hr_app_attendance_v1', JSON.stringify(reEvaluated));
-    } catch {}
+    saveAttendanceRecords(reEvaluated);
 
     if (onBatchUpdateAttendance) {
       onBatchUpdateAttendance(reEvaluated);
@@ -2299,10 +2298,8 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       companySettings
     );
 
-    // Direct persistent save
-    try {
-      localStorage.setItem('hr_app_attendance_v1', JSON.stringify(allMerged));
-    } catch {}
+    // Persistent save with automatic IndexedDB overflow for large datasets
+    saveAttendanceRecords(allMerged);
 
     if (onBatchUpdateAttendance) {
       onBatchUpdateAttendance(allMerged);

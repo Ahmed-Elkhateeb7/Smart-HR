@@ -1687,7 +1687,7 @@ export function buildAttendanceAuditDigest(
   records: AttendanceRecord[],
   employees: Employee[] = [],
   rawPunchesByEmpCode?: Record<string, RawPunchEvent[]>,
-  maxCases: number = 12
+  maxCases: number = 8
 ): AttendanceAuditDigest {
   const safeRecords = Array.isArray(records) ? records : [];
   let incompleteCount = 0;
@@ -1835,7 +1835,7 @@ export function buildAttendanceAuditDigest(
         if (bScore !== aScore) return bScore - aScore;
         return a.date.localeCompare(bRec.date);
       })
-      .slice(0, 10)
+      .slice(0, 6)
       .sort((a, bRec) => a.date.localeCompare(bRec.date));
 
     const keptDates = new Set<string>();
@@ -1853,7 +1853,7 @@ export function buildAttendanceAuditDigest(
     const sortedRaw = [...rawList].sort((x, y) => x.dtMs - y.dtMs);
     const filteredRaw = sortedRaw.filter((p) => keptDates.size === 0 || keptDates.has(p.dateStr));
     const finalRaw = (filteredRaw.length > 0 ? filteredRaw : sortedRaw)
-      .slice(0, 24)
+      .slice(0, 16)
       .map((p) => `${p.dateStr} ${p.timeStr} ${p.punchType || 'auto'}`);
 
     return {
