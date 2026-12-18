@@ -1282,9 +1282,19 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       return;
     }
 
+    if (typeof navigator !== 'undefined' && !navigator.onLine) {
+      setAiAuditError(
+        'لا يوجد اتصال بالإنترنت حالياً. تتطلب المراجعة الذكية اتصالاً بالشبكة، بينما تم حفظ نتائج المحرك الحسابي محلياً.'
+      );
+      return;
+    }
+
     setIsAiAuditing(true);
     setAiAuditError(null);
     setAppliedFixIds([]);
+
+    const controller = new AbortController();
+    const timeoutId = window.setTimeout(() => controller.abort(), 45000);
 
     try {
       const resolvedRules = resolveAttendanceSettings(companySettings);
@@ -1292,13 +1302,14 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         recordsToReview,
         employees || [],
         rawPunchesMapArg,
-        35
+        12
       );
       const rulesSummary = `سماح التأخير: ${resolvedRules.checkInGraceMinutes} د | سماح الانصراف المبكر: ${resolvedRules.earlyLeaveGraceMinutes} د | نافذة إزالة التكرار: ${resolvedRules.duplicatePunchWindowMinutes} د | تنبيه الإضافي الكبير: ${resolvedRules.largeOvertimeAlertHours} س | نظام إضافي الجمعة: ${resolvedRules.fridayOvertimeMode}`;
 
       const res = await fetch('/api/ai/review-attendance', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        signal: controller.signal,
         body: JSON.stringify({
           fileNames: fileNamesArg,
           digest,
@@ -1306,15 +1317,71 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         }),
       });
 
-      const data = await res.json().catch(() => ({}));
+      const rawBody = await res.text();
+      let data: any = null;
+      if (rawBody) {
+        try {
+          data = JSON.parse(rawBody);
+        } catch {
+          data = null;
+        }
+      }
+
       if (!res.ok) {
-        throw new Error(data?.error || 'تعذر الاتصال بخدمة المراجعة الذكية لحركات البصمة.');
+        if (data?.error) {
+          throw new Error(String(data.error));
+        }
+        if (res.status === 404) {
+          throw new Error(
+            'مسار خدمة المراجعة الذكية غير متاح على الخادم الحالي (404). يرجى التأكد من نشر الخادم بالكامل.'
+          );
+        }
+        if (res.status === 413) {
+          throw new Error(
+            'حجم ملف حركات البصمة المرسل كبير جداً للمراجعة في طلب واحد (413). يرجى تقسيم الملف والمحاولة مجدداً.'
+          );
+        }
+        if (res.status === 429) {
+          throw new Error(
+            'تم تجاوز الحد المؤقت لطلبات خدمة الذكاء الاصطناعي (429). يرجى الانتظار قليلاً ثم إعادة المحاولة.'
+          );
+        }
+        if (res.status === 502 || res.status === 504) {
+          throw new Error(
+            `انتهت مهلة الاتصال بخدمة المراجعة الذكية (${res.status}). يرجى الضغط على "تشغيل التدقيق" للمحاولة مرة أخرى.`
+          );
+        }
+        if (res.status === 503) {
+          throw new Error(
+            'خدمة المراجعة الذكية غير مفعّلة أو غير متاحة مؤقتاً على الخادم (503).'
+          );
+        }
+        throw new Error(
+          `تعذر إتمام المراجعة الذكية لحركات البصمة (رمز الحالة ${res.status}).`
+        );
+      }
+
+      if (!data || typeof data !== 'object') {
+        throw new Error(
+          'تم استلام استجابة غير متوقعة من خدمة المراجعة الذكية. يرجى إعادة المحاولة.'
+        );
       }
 
       setAiAuditResult(data as AttendanceAuditResult);
     } catch (err: any) {
-      setAiAuditError(err?.message || 'حدث خطأ أثناء المراجعة الذكية.');
+      if (err?.name === 'AbortError') {
+        setAiAuditError(
+          'استغرقت المراجعة الذكية وقتاً أطول من المتوقع (تجاوزت 45 ثانية). يرجى الضغط على "تشغيل التدقيق" للمحاولة مرة أخرى.'
+        );
+      } else if (err instanceof TypeError) {
+        setAiAuditError(
+          'فشل الوصول إلى خادم المراجعة الذكية. يرجى التحقق من اتصال الإنترنت ثم إعادة المحاولة.'
+        );
+      } else {
+        setAiAuditError(err?.message || 'حدث خطأ أثناء المراجعة الذكية.');
+      }
     } finally {
+      window.clearTimeout(timeoutId);
       setIsAiAuditing(false);
     }
   };

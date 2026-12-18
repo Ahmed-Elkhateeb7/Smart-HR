@@ -1641,7 +1641,7 @@ export interface AuditEmployeeCase {
   employeeName: string;
   anchorShiftNumber?: 1 | 2 | 3;
   anchorWeekDate?: string;
-  rawPunches: { date: string; time: string; type: 'in' | 'out' | 'auto' }[];
+  rawPunches: string[];
   computedRecords: {
     date: string;
     dayNameAr: string;
@@ -1680,13 +1680,14 @@ export interface AttendanceAuditDigest {
 
 /**
  * Compresses an entire attendance batch + optional raw punch timelines into
- * the prioritized anomalous/interesting cases for server-side Gemini AI review.
+ * a compact, prioritized set of anomalous/interesting cases (~10-20KB) for fast
+ * server-side Gemini AI review without hitting payload or proxy timeout limits.
  */
 export function buildAttendanceAuditDigest(
   records: AttendanceRecord[],
   employees: Employee[] = [],
   rawPunchesByEmpCode?: Record<string, RawPunchEvent[]>,
-  maxCases: number = 35
+  maxCases: number = 12
 ): AttendanceAuditDigest {
   const safeRecords = Array.isArray(records) ? records : [];
   let incompleteCount = 0;
@@ -1703,6 +1704,7 @@ export function buildAttendanceAuditDigest(
       employeeName: string;
       emp?: Employee;
       records: AttendanceRecord[];
+      flaggedDates: Set<string>;
       flags: Set<string>;
       priorityScore: number;
     }
@@ -1717,6 +1719,7 @@ export function buildAttendanceAuditDigest(
         employeeName: matched?.name || r.employeeName,
         emp: matched,
         records: [],
+        flaggedDates: new Set(),
         flags: new Set(),
         priorityScore: 0,
       });
@@ -1724,39 +1727,54 @@ export function buildAttendanceAuditDigest(
     const bucket = byEmp.get(code)!;
     bucket.records.push(r);
 
+    let recFlagged = false;
     if (r.status === 'incomplete' || r.checkIn === '-' || r.checkOut === '-') {
       incompleteCount++;
       bucket.flags.add('missing_punch');
       bucket.priorityScore += 4;
+      recFlagged = true;
     }
     if (r.isDoubleShift) {
       doubleShiftCount++;
       bucket.flags.add('back_to_back');
-      bucket.priorityScore += 6;
+      bucket.priorityScore += 8;
+      recFlagged = true;
     }
     if (r.crossMidnight) {
       crossMidnightCount++;
       bucket.flags.add('cross_midnight');
       bucket.priorityScore += 1;
+      recFlagged = true;
     }
     if ((r.pendingLargeOvertimeHours || 0) > 0) {
       largeOvertimeCount++;
       bucket.flags.add('large_overtime');
       bucket.priorityScore += 4;
+      recFlagged = true;
     }
     if ((r.actualWorkedHours || 0) > 13 || ((r.actualWorkedHours || 0) > 0 && (r.actualWorkedHours || 0) < 3)) {
       abnormalHoursCount++;
       bucket.flags.add('abnormal_hours');
-      bucket.priorityScore += 5;
+      bucket.priorityScore += 6;
+      recFlagged = true;
     }
     if ((r.duplicatePunchesRemoved || 0) > 0) {
       totalDuplicatesRemoved += r.duplicatePunchesRemoved || 0;
       bucket.flags.add('duplicate_punches');
       bucket.priorityScore += 2;
+      recFlagged = true;
     }
     if (r.needsReview) {
       bucket.flags.add('needs_review');
       bucket.priorityScore += 2;
+      recFlagged = true;
+    }
+
+    if (recFlagged && r.date) {
+      bucket.flaggedDates.add(r.date);
+      if (r.checkOutDate && r.checkOutDate !== r.date) {
+        bucket.flaggedDates.add(r.checkOutDate);
+      }
     }
   }
 
@@ -1785,7 +1803,9 @@ export function buildAttendanceAuditDigest(
           const gapMins = (cd.utcMs + cm * 60000 - (pd.utcMs + pm * 60000)) / 60000;
           if (gapMins >= -60 && gapMins <= 120) {
             bucket.flags.add('back_to_back');
-            bucket.priorityScore += 6;
+            bucket.priorityScore += 8;
+            bucket.flaggedDates.add(prev.date);
+            bucket.flaggedDates.add(curr.date);
           }
         }
       }
@@ -1799,26 +1819,50 @@ export function buildAttendanceAuditDigest(
   const selected = (flaggedBuckets.length > 0 ? flaggedBuckets : allBuckets).slice(0, maxCases);
 
   const cases: AuditEmployeeCase[] = selected.map((b) => {
+    // Keep only flagged records + immediate neighbors (max 10 per employee)
+    const contextDates = new Set<string>();
+    b.flaggedDates.forEach((d) => {
+      contextDates.add(d);
+      contextDates.add(addDaysYMD(d, -1));
+      contextDates.add(addDaysYMD(d, 1));
+    });
+
+    const prioritizedRecords = b.records
+      .filter((r) => b.flaggedDates.size === 0 || b.flaggedDates.has(r.date) || contextDates.has(r.date))
+      .sort((a, bRec) => {
+        const aScore = (a.isDoubleShift ? 4 : 0) + (a.status === 'incomplete' ? 3 : 0) + (a.needsReview ? 2 : 0);
+        const bScore = (bRec.isDoubleShift ? 4 : 0) + (bRec.status === 'incomplete' ? 3 : 0) + (bRec.needsReview ? 2 : 0);
+        if (bScore !== aScore) return bScore - aScore;
+        return a.date.localeCompare(bRec.date);
+      })
+      .slice(0, 10)
+      .sort((a, bRec) => a.date.localeCompare(bRec.date));
+
+    const keptDates = new Set<string>();
+    prioritizedRecords.forEach((r) => {
+      keptDates.add(r.date);
+      if (r.checkOutDate) keptDates.add(r.checkOutDate);
+      keptDates.add(addDaysYMD(r.date, 1));
+    });
+
     const rawList =
       rawPunchesByEmpCode?.[b.employeeCode] ||
       (b.emp?.id ? rawPunchesByEmpCode?.[b.emp.id] : undefined) ||
       [];
-    const trimmedRaw = [...rawList]
-      .sort((x, y) => x.dtMs - y.dtMs)
-      .slice(0, 60)
-      .map((p) => ({
-        date: p.dateStr,
-        time: p.timeStr,
-        type: (p.punchType || 'auto') as 'in' | 'out' | 'auto',
-      }));
+
+    const sortedRaw = [...rawList].sort((x, y) => x.dtMs - y.dtMs);
+    const filteredRaw = sortedRaw.filter((p) => keptDates.size === 0 || keptDates.has(p.dateStr));
+    const finalRaw = (filteredRaw.length > 0 ? filteredRaw : sortedRaw)
+      .slice(0, 24)
+      .map((p) => `${p.dateStr} ${p.timeStr} ${p.punchType || 'auto'}`);
 
     return {
       employeeCode: b.employeeCode,
       employeeName: b.employeeName,
       anchorShiftNumber: b.emp?.anchorShiftNumber,
       anchorWeekDate: b.emp?.anchorWeekDate,
-      rawPunches: trimmedRaw,
-      computedRecords: b.records.slice(0, 40).map((r) => ({
+      rawPunches: finalRaw,
+      computedRecords: prioritizedRecords.map((r) => ({
         date: r.date,
         dayNameAr: r.dayNameAr || getArabicDayName(r.date),
         checkIn: r.checkIn,
@@ -1835,7 +1879,7 @@ export function buildAttendanceAuditDigest(
         fridayOvertimeHours: r.fridayOvertimeHours || 0,
         pendingLargeOvertimeHours: r.pendingLargeOvertimeHours || 0,
         duplicatePunchesRemoved: r.duplicatePunchesRemoved || 0,
-        reviewReasons: r.reviewReasons || [],
+        reviewReasons: (r.reviewReasons || []).slice(0, 3),
       })),
       flags: Array.from(b.flags),
     };

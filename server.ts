@@ -10,6 +10,19 @@ const app = express();
 const PORT = 3000;
 
 app.use(express.json({ limit: '50mb' }));
+app.use((err: any, _req: express.Request, res: express.Response, next: express.NextFunction) => {
+  if (err?.type === 'entity.too.large' || err?.status === 413) {
+    return res.status(413).json({
+      error: 'حجم البيانات المرسلة كبير جداً للمعالجة في طلب واحد (413).',
+    });
+  }
+  if (err instanceof SyntaxError && 'body' in err) {
+    return res.status(400).json({
+      error: 'صيغة البيانات المرسلة إلى الخادم غير صالحة (JSON غير مكتمل).',
+    });
+  }
+  return next(err);
+});
 
 // Lazy initializer for Gemini client
 let aiInstance: GoogleGenAI | null = null;
@@ -472,7 +485,7 @@ app.post('/api/ai/review-attendance', async (req, res) => {
     if (!ai) {
       return res.status(503).json({
         error:
-          'مفتاح GEMINI_API_KEY غير مُعرّف على الخادم. يرجى إضافته في Settings > Secrets لتشغيل المراجعة الذكية لحركات البصمة.',
+          'مفتاح GEMINI_API_KEY غير مُعرّف على الخادم. يرجى إضافته في Settings / Secrets لتشغيل المراجعة الذكية لحركات البصمة.',
       });
     }
 
@@ -518,7 +531,7 @@ ${rulesSummary ? `إعدادات إضافية:\n${rulesSummary}\n` : ''}
 - عدد الموظفين المحددين للمراجعة: ${digest.flaggedEmployeesCount ?? 0}
 
 الحالات التفصيلية (بصمات خام + السجلات الناتجة):
-${JSON.stringify(digest.cases || [], null, 2)}`;
+${JSON.stringify(digest.cases || [])}`;
 
     const interaction = await ai.interactions.create({
       model: 'gemini-helium',
@@ -526,7 +539,7 @@ ${JSON.stringify(digest.cases || [], null, 2)}`;
       input: payloadText,
       store: false,
       generation_config: {
-        thinking_level: 'medium',
+        thinking_level: 'low',
       },
       response_format: {
         type: 'text',
@@ -614,23 +627,157 @@ ${JSON.stringify(digest.cases || [], null, 2)}`;
       });
     }
 
-    const parsed = JSON.parse(rawText);
+    const cleanedText = rawText
+      .replace(/^```(?:json)?\s*/i, '')
+      .replace(/\s*```$/i, '')
+      .trim();
+
+    let parsed: any;
+    try {
+      parsed = JSON.parse(cleanedText);
+    } catch {
+      const firstBrace = cleanedText.indexOf('{');
+      const lastBrace = cleanedText.lastIndexOf('}');
+      if (firstBrace !== -1 && lastBrace > firstBrace) {
+        parsed = JSON.parse(cleanedText.slice(firstBrace, lastBrace + 1));
+      } else {
+        return res.status(502).json({
+          error: 'تعذر قراءة رد نموذج الذكاء الاصطناعي بصيغة JSON صالحة. يرجى إعادة المحاولة.',
+        });
+      }
+    }
+
+    const validSeverities = new Set(['info', 'warning', 'critical']);
+    const validCategories = new Set([
+      'back_to_back',
+      'cross_midnight',
+      'duplicate_punches',
+      'missing_punch',
+      'shift_mismatch',
+      'abnormal_hours',
+      'large_overtime',
+      'friday_rule',
+      'other',
+    ]);
+    const validActions = new Set(['update', 'add', 'delete']);
+
+    const normalizedAnomalies = Array.isArray(parsed?.anomalies)
+      ? parsed.anomalies
+          .filter((item: any) => item && typeof item === 'object')
+          .map((item: any, idx: number) => {
+            const rawPatch = item.fix_patch;
+            const hasValidPatch =
+              Boolean(item.can_auto_fix) &&
+              rawPatch &&
+              typeof rawPatch === 'object' &&
+              validActions.has(String(rawPatch.action)) &&
+              typeof rawPatch.target_date === 'string' &&
+              rawPatch.target_date.trim() !== '';
+
+            return {
+              id: String(item.id || `anomaly-${idx + 1}`),
+              employee_code: String(item.employee_code || ''),
+              employee_name: String(item.employee_name || 'غير محدد'),
+              date: String(item.date || ''),
+              severity: validSeverities.has(String(item.severity))
+                ? String(item.severity)
+                : 'warning',
+              category: validCategories.has(String(item.category))
+                ? String(item.category)
+                : 'other',
+              title: String(item.title || 'ملاحظة تدقيق'),
+              explanation: String(item.explanation || ''),
+              raw_punches_summary: String(item.raw_punches_summary || ''),
+              suggested_action: String(item.suggested_action || ''),
+              can_auto_fix: hasValidPatch,
+              ...(hasValidPatch
+                ? {
+                    fix_patch: {
+                      action: String(rawPatch.action),
+                      target_date: String(rawPatch.target_date),
+                      check_in: String(rawPatch.check_in || ''),
+                      check_out: String(rawPatch.check_out || ''),
+                      ...(rawPatch.check_out_date
+                        ? { check_out_date: String(rawPatch.check_out_date) }
+                        : {}),
+                      ...(rawPatch.shift_name
+                        ? { shift_name: String(rawPatch.shift_name) }
+                        : {}),
+                      note: String(rawPatch.note || ''),
+                    },
+                  }
+                : {}),
+            };
+          })
+      : [];
+
+    const overallHealth = ['clean', 'warnings', 'issues_found'].includes(
+      String(parsed?.overall_health)
+    )
+      ? String(parsed.overall_health)
+      : normalizedAnomalies.length > 0
+      ? 'warnings'
+      : 'clean';
+
     return res.json({
-      overall_health: parsed.overall_health || 'warnings',
-      audit_summary: String(parsed.audit_summary || ''),
+      overall_health: overallHealth,
+      audit_summary: String(parsed?.audit_summary || ''),
       analyzed_employees_count: Number(digest.totalEmployees) || 0,
       analyzed_records_count: Number(digest.totalRecords) || 0,
-      key_insights: Array.isArray(parsed.key_insights)
+      key_insights: Array.isArray(parsed?.key_insights)
         ? parsed.key_insights.map((x: unknown) => String(x)).filter(Boolean)
         : [],
-      anomalies: Array.isArray(parsed.anomalies) ? parsed.anomalies : [],
+      anomalies: normalizedAnomalies,
       reviewed_at: new Date().toISOString(),
     });
   } catch (error: any) {
     console.error('Error in /api/ai/review-attendance:', error);
+    const statusCode = Number(error?.status || error?.statusCode || error?.code) || 0;
+    const rawMsg = String(error?.message || '');
+    const lowerMsg = rawMsg.toLowerCase();
+
+    if (
+      statusCode === 401 ||
+      statusCode === 403 ||
+      lowerMsg.includes('api key') ||
+      lowerMsg.includes('api_key') ||
+      lowerMsg.includes('permission denied')
+    ) {
+      return res.status(401).json({
+        error:
+          'تعذر التحقق من مفتاح خدمة الذكاء الاصطناعي (GEMINI_API_KEY). يرجى مراجعة المفتاح في إعدادات الخادم.',
+      });
+    }
+
+    if (
+      statusCode === 429 ||
+      lowerMsg.includes('quota') ||
+      lowerMsg.includes('rate limit') ||
+      lowerMsg.includes('resource exhausted')
+    ) {
+      return res.status(429).json({
+        error:
+          'تم الوصول إلى الحد المؤقت لطلبات خدمة الذكاء الاصطناعي (429). يرجى الانتظار قليلاً ثم إعادة التدقيق.',
+      });
+    }
+
+    if (
+      statusCode === 408 ||
+      statusCode === 504 ||
+      lowerMsg.includes('timeout') ||
+      lowerMsg.includes('timed out') ||
+      lowerMsg.includes('deadline exceeded') ||
+      error?.name === 'AbortError'
+    ) {
+      return res.status(504).json({
+        error:
+          'انتهت مهلة انتظار استجابة خدمة الذكاء الاصطناعي. يرجى الضغط على "تشغيل التدقيق" للمحاولة مرة أخرى.',
+      });
+    }
+
     return res.status(500).json({
-      error: error?.message
-        ? `تعذر إتمام المراجعة الذكية لحركات البصمة: ${error.message}`
+      error: rawMsg
+        ? `تعذر إتمام المراجعة الذكية لحركات البصمة: ${rawMsg}`
         : 'حدث خطأ أثناء المراجعة الذكية لحركات البصمة.',
     });
   }
