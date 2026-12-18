@@ -53,6 +53,8 @@ import {
   BiometricPunchLog,
   BiometricSyncSettings,
   BiometricDeviceType,
+  AttendanceAuditResult,
+  AttendanceAuditAnomaly,
 } from '../types';
 import {
   fetchBiometricPunchesFromDevice,
@@ -62,6 +64,7 @@ import {
 } from '../utils/biometricSync';
 import {
   addDaysYMD,
+  buildAttendanceAuditDigest,
   buildMonthlyEmployeeSummaries,
   evaluateAllAttendanceRecords,
   evaluateAttendanceRecord,
@@ -79,6 +82,7 @@ import { BiometricSyncModal } from './biometric/BiometricSyncModal';
 import { BiometricBridgeModal } from './biometric/BiometricBridgeModal';
 import { BiometricDevicesTab } from './biometric/BiometricDevicesTab';
 import { BiometricLogsTab } from './biometric/BiometricLogsTab';
+import { AttendanceAiAuditPanel } from './AttendanceAiAuditPanel';
 
 export const getTodayDateString = (): string => {
   const d = new Date();
@@ -290,12 +294,28 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     updatedDates: string[];
     recordsSummary: {
       employeeName: string;
+      employeeCode?: string;
       date: string;
       checkIn: string;
       checkOut: string;
+      checkOutDate?: string;
+      shiftName?: string;
+      actualWorkedHours?: number;
+      crossMidnight?: boolean;
+      isDoubleShift?: boolean;
+      needsReview?: boolean;
       status: string;
     }[];
   } | null>(null);
+
+  // Smart AI Biometric Attendance Auditor State
+  const [showAiAuditModal, setShowAiAuditModal] = useState(false);
+  const [isAiAuditing, setIsAiAuditing] = useState(false);
+  const [aiAuditError, setAiAuditError] = useState<string | null>(null);
+  const [aiAuditResult, setAiAuditResult] = useState<AttendanceAuditResult | null>(null);
+  const [appliedFixIds, setAppliedFixIds] = useState<string[]>([]);
+  const [lastRawPunchesByEmp, setLastRawPunchesByEmp] = useState<Record<string, RawPunchEvent[]>>({});
+  const [lastAuditFileNames, setLastAuditFileNames] = useState<string[]>([]);
 
   // New Shift state
   const [newShift, setNewShift] = useState<Partial<Shift>>({
@@ -1251,6 +1271,168 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     triggerNotification('تم تحميل نموذج إكسيل لاستيراد سجلات الحضور بنجاح.');
   };
 
+  // Run server-side AI biometric auditor on attendance batch + raw punch timelines
+  const runAiAttendanceAudit = async (
+    recordsToReview: AttendanceRecord[],
+    fileNamesArg: string[] = [],
+    rawPunchesMapArg?: Record<string, RawPunchEvent[]>
+  ) => {
+    if (!recordsToReview || recordsToReview.length === 0) {
+      setAiAuditError('لا توجد سجلات حضور لمراجعتها حالياً.');
+      return;
+    }
+
+    setIsAiAuditing(true);
+    setAiAuditError(null);
+    setAppliedFixIds([]);
+
+    try {
+      const resolvedRules = resolveAttendanceSettings(companySettings);
+      const digest = buildAttendanceAuditDigest(
+        recordsToReview,
+        employees || [],
+        rawPunchesMapArg,
+        35
+      );
+      const rulesSummary = `سماح التأخير: ${resolvedRules.checkInGraceMinutes} د | سماح الانصراف المبكر: ${resolvedRules.earlyLeaveGraceMinutes} د | نافذة إزالة التكرار: ${resolvedRules.duplicatePunchWindowMinutes} د | تنبيه الإضافي الكبير: ${resolvedRules.largeOvertimeAlertHours} س | نظام إضافي الجمعة: ${resolvedRules.fridayOvertimeMode}`;
+
+      const res = await fetch('/api/ai/review-attendance', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          fileNames: fileNamesArg,
+          digest,
+          rulesSummary,
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        throw new Error(data?.error || 'تعذر الاتصال بخدمة المراجعة الذكية لحركات البصمة.');
+      }
+
+      setAiAuditResult(data as AttendanceAuditResult);
+    } catch (err: any) {
+      setAiAuditError(err?.message || 'حدث خطأ أثناء المراجعة الذكية.');
+    } finally {
+      setIsAiAuditing(false);
+    }
+  };
+
+  // Apply a one-click AI-recommended fix patch to attendance records
+  const handleApplyAiFix = (anomaly: AttendanceAuditAnomaly) => {
+    const patch = anomaly.fix_patch;
+    if (!patch) return;
+
+    const matchedEmp = matchEmployeeForRecord(
+      anomaly.employee_code,
+      anomaly.employee_name,
+      employees || []
+    );
+    const targetEmpId = matchedEmp?.id || anomaly.employee_code;
+    const targetDate = patch.target_date || anomaly.date;
+    let nextRecords = [...(attendance || [])];
+
+    if (patch.action === 'delete') {
+      nextRecords = nextRecords.filter((r) => {
+        const sameEmp =
+          r.employeeId === targetEmpId ||
+          (r.employeeCode && r.employeeCode === anomaly.employee_code) ||
+          r.employeeName === anomaly.employee_name;
+        return !(sameEmp && r.date === targetDate);
+      });
+    } else {
+      const existingIdx = nextRecords.findIndex((r) => {
+        const sameEmp =
+          r.employeeId === targetEmpId ||
+          (r.employeeCode && r.employeeCode === anomaly.employee_code) ||
+          r.employeeName === anomaly.employee_name;
+        return sameEmp && r.date === targetDate;
+      });
+
+      if (existingIdx >= 0) {
+        const existing = nextRecords[existingIdx];
+        const updated = evaluateAttendanceRecord(
+          {
+            ...existing,
+            checkIn: patch.check_in || existing.checkIn,
+            checkOut: patch.check_out || existing.checkOut,
+            checkOutDate: patch.check_out_date || existing.checkOutDate,
+            shiftName: patch.shift_name || existing.shiftName,
+            verificationMethod: 'manual',
+            aiAuditStatus: 'ok',
+            aiAuditNote: patch.note,
+            notes: existing.notes
+              ? `${existing.notes} | تصحيح المراجعة الذكية: ${patch.note}`
+              : `تصحيح المراجعة الذكية: ${patch.note}`,
+          },
+          matchedEmp,
+          shifts,
+          companySettings,
+          { respectManualShift: Boolean(patch.shift_name) }
+        );
+        nextRecords[existingIdx] = updated;
+      } else {
+        const newRec = evaluateAttendanceRecord(
+          {
+            id: `att-ai-${targetEmpId}-${targetDate}-${Date.now()}`,
+            employeeId: targetEmpId,
+            employeeCode: matchedEmp?.employeeCode || anomaly.employee_code,
+            employeeName: matchedEmp?.name || anomaly.employee_name,
+            department: matchedEmp?.department || 'عام',
+            date: targetDate,
+            checkIn: patch.check_in || '-',
+            checkOut: patch.check_out || '-',
+            checkOutDate: patch.check_out_date,
+            shiftName: patch.shift_name || '',
+            delayMinutes: 0,
+            earlyLeaveMinutes: 0,
+            status: 'present',
+            verificationMethod: 'manual',
+            aiAuditStatus: 'ok',
+            aiAuditNote: patch.note,
+            notes: `تمت الإضافة عبر المراجعة الذكية: ${patch.note}`,
+          },
+          matchedEmp,
+          shifts,
+          companySettings,
+          { respectManualShift: Boolean(patch.shift_name) }
+        );
+        nextRecords.push(newRec);
+      }
+    }
+
+    const reEvaluated = evaluateAllAttendanceRecords(
+      nextRecords,
+      employees || [],
+      shifts,
+      companySettings
+    );
+
+    try {
+      localStorage.setItem('hr_app_attendance_v1', JSON.stringify(reEvaluated));
+    } catch {}
+
+    if (onBatchUpdateAttendance) {
+      onBatchUpdateAttendance(reEvaluated);
+    }
+
+    setAppliedFixIds((prev) => (prev.includes(anomaly.id) ? prev : [...prev, anomaly.id]));
+    triggerNotification(
+      `تم تطبيق تصحيح المراجعة الذكية للموظف ${anomaly.employee_name} (${targetDate}) بنجاح.`
+    );
+  };
+
+  // Helper: Build local Date object cleanly from YYYY-MM-DD and HH:MM without timezone shifting
+  const buildLocalPunchDate = (dStr: string, tStr: string): Date | null => {
+    const parsed = parseYMDLocal(dStr);
+    const mins = parseTimeToMinutes(tStr);
+    if (!parsed || mins === null) return null;
+    const hh = Math.floor(mins / 60);
+    const mm = mins % 60;
+    return new Date(parsed.y, parsed.m - 1, parsed.d, hh, mm, 0);
+  };
+
   // Main multi-format attendance importer (CSV, XLS, XLSX, DAT, ABT, TXT)
   const handleImportAttendanceFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const fileList = e.target.files;
@@ -1482,8 +1664,8 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
 
             for (const pTime of punchTimes) {
               totalLogsParsed++;
-              const punchDt = new Date(`${dateStr}T${pTime}:00`);
-              if (!isNaN(punchDt.getTime())) {
+              const punchDt = buildLocalPunchDate(dateStr, pTime);
+              if (punchDt && !isNaN(punchDt.getTime())) {
                 rec.punches.push({
                   dt: punchDt,
                   dateStr,
@@ -1523,8 +1705,8 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
               });
             }
             const rec = userPunchesMap.get(autoParsed.id)!;
-            const punchDt = new Date(`${dateStr}T${autoParsed.times[0]}:00`);
-            if (!isNaN(punchDt.getTime())) {
+            const punchDt = buildLocalPunchDate(dateStr, autoParsed.times[0]);
+            if (punchDt && !isNaN(punchDt.getTime())) {
               rec.punches.push({
                 dt: punchDt,
                 dateStr,
@@ -1654,8 +1836,8 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
 
             for (const tStr of foundTimes) {
               totalLogsParsed++;
-              const punchDt = new Date(`${foundDate}T${tStr}:00`);
-              if (!isNaN(punchDt.getTime())) {
+              const punchDt = buildLocalPunchDate(foundDate, tStr);
+              if (punchDt && !isNaN(punchDt.getTime())) {
                 rec.punches.push({
                   dt: punchDt,
                   dateStr: foundDate,
@@ -1705,9 +1887,16 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     const updatedDatesSet = new Set<string>();
     const recordsSummaryList: {
       employeeName: string;
+      employeeCode?: string;
       date: string;
       checkIn: string;
       checkOut: string;
+      checkOutDate?: string;
+      shiftName?: string;
+      actualWorkedHours?: number;
+      crossMidnight?: boolean;
+      isDoubleShift?: boolean;
+      needsReview?: boolean;
       status: string;
     }[] = [];
 
@@ -1850,15 +2039,32 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
         }
       }
 
+      // Never blindly squash a cross-midnight overnight shift with a daytime shift on the same calendar date!
+      if (
+        hasExistingIn &&
+        hasExistingOut &&
+        hasIncomingIn &&
+        hasIncomingOut &&
+        existing.crossMidnight !== incoming.crossMidnight
+      ) {
+        // Prefer the complete record with explicit double-shift / valid shift pairing
+        const chosen = incoming.isDoubleShift ? incoming : existing.crossMidnight ? existing : incoming;
+        return chosen;
+      }
+
       if (hasExistingIn && hasIncomingIn && existing.checkIn !== incoming.checkIn && hasIncomingOut) {
         const eMins = parseTimeToMinutes(existing.checkIn) ?? 0;
         const iMins = parseTimeToMinutes(incoming.checkIn) ?? 0;
         mergedIn = eMins <= iMins ? existing.checkIn : incoming.checkIn;
       }
       if (hasExistingOut && hasIncomingOut && existing.checkOut !== incoming.checkOut) {
-        const eMins = parseTimeToMinutes(existing.checkOut) ?? 0;
-        const iMins = parseTimeToMinutes(incoming.checkOut) ?? 0;
-        mergedOut = eMins >= iMins ? existing.checkOut : incoming.checkOut;
+        if (existing.crossMidnight || incoming.crossMidnight) {
+          mergedOut = hasIncomingOut ? incoming.checkOut : existing.checkOut;
+        } else {
+          const eMins = parseTimeToMinutes(existing.checkOut) ?? 0;
+          const iMins = parseTimeToMinutes(incoming.checkOut) ?? 0;
+          mergedOut = eMins >= iMins ? existing.checkOut : incoming.checkOut;
+        }
       }
 
       const matchedEmp = matchEmployeeForRecord(
@@ -1873,6 +2079,8 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
           ...incoming,
           checkIn: mergedIn,
           checkOut: mergedOut,
+          checkOutDate: incoming.checkOutDate || existing.checkOutDate,
+          isDoubleShift: Boolean(existing.isDoubleShift || incoming.isDoubleShift),
           duplicatePunchesRemoved:
             (existing.duplicatePunchesRemoved || 0) + (incoming.duplicatePunchesRemoved || 0),
         },
@@ -1945,9 +2153,16 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       updatedDatesSet.add(rec.date);
       recordsSummaryList.push({
         employeeName: rec.employeeName,
+        employeeCode: rec.employeeCode,
         date: rec.date,
         checkIn: rec.checkIn,
         checkOut: rec.checkOut,
+        checkOutDate: rec.checkOutDate,
+        shiftName: rec.shiftName,
+        actualWorkedHours: rec.actualWorkedHours,
+        crossMidnight: rec.crossMidnight,
+        isDoubleShift: rec.isDoubleShift,
+        needsReview: rec.needsReview,
         status:
           rec.status === 'incomplete'
             ? 'غير مسجل (تعبئة)'
@@ -2030,6 +2245,19 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       finalRecordsList.forEach((r) => onUpdateAttendanceRecord(r));
     }
 
+    // Capture raw punch timelines per employee code for intelligent AI biometric audit
+    const rawPunchesSnapshot: Record<string, RawPunchEvent[]> = {};
+    userPunchesMap.forEach(({ punches, rawId }) => {
+      rawPunchesSnapshot[rawId] = punches.map((p) => ({
+        dtMs: p.dt.getTime(),
+        dateStr: p.dateStr,
+        timeStr: p.timeStr,
+        punchType: p.punchType,
+      }));
+    });
+    setLastRawPunchesByEmp(rawPunchesSnapshot);
+    setLastAuditFileNames(fileNames);
+
     const datesArray = Array.from(updatedDatesSet);
     setSelectedDate('');
 
@@ -2045,8 +2273,11 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     setShowDatImportModal(true);
 
     triggerNotification(
-      `تم استيراد سجلات الحضور بنجاح (${fileNames.join(' و ')}) ومعالجة ${matchedCount} سجلاً في كشف الحضور!`
+      `تم استيراد سجلات الحضور بنجاح (${fileNames.join(' و ')}) ومعالجة ${matchedCount} سجلاً — جارٍ تشغيل المراجعة الذكية لحركات البصمة...`
     );
+
+    // Automatically launch server-side AI biometric review on the uploaded batch
+    void runAiAttendanceAudit(finalRecordsList, fileNames, rawPunchesSnapshot);
 
     if (fileInputRef.current) {
       fileInputRef.current.value = '';
@@ -2857,10 +3088,25 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
             </button>
             <button
               onClick={() => setShowAiModal(true)}
-              className="px-3 py-1.5 rounded-full border border-transparent text-white text-xs font-bold bg-orange-500 hover:bg-orange-600 transition-colors flex items-center gap-1.5 shadow-sm shadow-orange-500/20 active:scale-98"
+              className="px-3 py-1.5 rounded-full border border-transparent text-white text-xs font-bold bg-orange-500 hover:bg-orange-600 transition-colors flex items-center gap-1.5 shadow-sm shadow-orange-500/20 active:scale-98 cursor-pointer"
             >
               <Sparkles className="w-4 h-4" />
               ذكاء الحضور
+            </button>
+            <button
+              onClick={() => {
+                setShowAiAuditModal(true);
+                void runAiAttendanceAudit(
+                  attendance,
+                  lastAuditFileNames,
+                  Object.keys(lastRawPunchesByEmp).length > 0 ? lastRawPunchesByEmp : undefined
+                );
+              }}
+              className="px-3 py-1.5 rounded-full border border-transparent text-white text-xs font-bold bg-gradient-to-r from-indigo-600 to-violet-600 hover:from-indigo-700 hover:to-violet-700 transition-all flex items-center gap-1.5 shadow-sm shadow-indigo-500/25 active:scale-98 cursor-pointer"
+              title="فحص ومراجعة جميع حركات البصمة والورديات المتصلة والأخطاء الخفية بالذكاء الاصطناعي"
+            >
+              <ShieldCheck className="w-4 h-4" />
+              <span>مراجعة ذكية للبصمات</span>
             </button>
             <button
               onClick={() => fileInputRef.current?.click()}
@@ -3057,14 +3303,22 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                               <span>غير مسجل (تعبئة)</span>
                             </button>
                           ) : (
-                            <div className="flex items-center gap-1">
+                            <div className="flex items-center gap-1 flex-wrap">
                               <span className="text-blue-600 font-mono font-bold">{rec.checkOut}</span>
                               {rec.crossMidnight && (
                                 <span
-                                  className="px-1 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-[9px] font-bold"
-                                  title="وردية ليلية عابرة لمنتصف الليل"
+                                  className="px-1.5 py-0.5 rounded bg-indigo-50 dark:bg-indigo-950 text-indigo-700 dark:text-indigo-300 text-[9px] font-bold font-mono"
+                                  title={`خروج بتاريخ اليوم التالي: ${rec.checkOutDate || addDaysYMD(rec.date, 1)}`}
                                 >
-                                  +1 يوم
+                                  +1 يوم{rec.checkOutDate && rec.checkOutDate !== rec.date ? ` (${rec.checkOutDate.slice(5)})` : ''}
+                                </span>
+                              )}
+                              {rec.isDoubleShift && (
+                                <span
+                                  className="px-1.5 py-0.5 rounded bg-violet-100 dark:bg-violet-950 text-violet-800 dark:text-violet-300 text-[9px] font-bold"
+                                  title="تبديل وردية متصل بدون فاصل (Back-to-Back)"
+                                >
+                                  تبديل متصل
                                 </span>
                               )}
                             </div>
@@ -4351,6 +4605,23 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
               </div>
             </div>
 
+            {/* Smart AI Biometric Audit Panel (auto-runs on upload) */}
+            <AttendanceAiAuditPanel
+              result={aiAuditResult}
+              isLoading={isAiAuditing}
+              error={aiAuditError}
+              appliedFixIds={appliedFixIds}
+              onRetry={() =>
+                void runAiAttendanceAudit(
+                  attendance,
+                  lastAuditFileNames.length > 0 ? lastAuditFileNames : datImportSummary.fileNames,
+                  Object.keys(lastRawPunchesByEmp).length > 0 ? lastRawPunchesByEmp : undefined
+                )
+              }
+              onApplyFix={handleApplyAiFix}
+              compact={true}
+            />
+
             {/* Summary List Table */}
             <div className="overflow-y-auto max-h-56 border border-slate-200 dark:border-slate-700 rounded-2xl">
               <table className="w-full text-right text-xs">
@@ -4367,21 +4638,40 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                   {datImportSummary.recordsSummary.map((rec, idx) => (
                     <tr key={idx} className="hover:bg-slate-50 dark:hover:bg-slate-900/40">
                       <td className="p-2.5 font-bold text-slate-800 dark:text-slate-200">
-                        {formatEmployeeDisplayName(rec.employeeName, undefined, employees)}
+                        <div>{formatEmployeeDisplayName(rec.employeeName, undefined, employees)}</div>
+                        {rec.shiftName && (
+                          <div className="text-[10px] font-medium text-slate-500 dark:text-slate-400 flex items-center gap-1 flex-wrap mt-0.5">
+                            <span>{rec.shiftName}</span>
+                            {rec.isDoubleShift && (
+                              <span className="px-1.5 py-0.2 rounded bg-violet-100 dark:bg-violet-950 text-violet-800 dark:text-violet-300 font-bold text-[9px]">
+                                تبديل متصل
+                              </span>
+                            )}
+                          </div>
+                        )}
                       </td>
                       <td className="p-2.5 text-center font-mono text-slate-600 dark:text-slate-400">
                         {rec.date}
                       </td>
-                      <td className="p-2.5 text-center font-bold text-emerald-600">
+                      <td className="p-2.5 text-center font-bold text-emerald-600 font-mono">
                         {rec.checkIn}
                       </td>
-                      <td className="p-2.5 text-center font-bold text-blue-600">
-                        {rec.checkOut}
+                      <td className="p-2.5 text-center font-bold text-blue-600 font-mono">
+                        <div className="flex flex-col items-center gap-0.5">
+                          <span>{rec.checkOut}</span>
+                          {rec.crossMidnight && rec.checkOutDate && rec.checkOutDate !== rec.date && (
+                            <span className="text-[9px] font-bold text-indigo-700 dark:text-indigo-300 bg-indigo-50 dark:bg-indigo-950 px-1.5 rounded">
+                              +1 يوم ({rec.checkOutDate.slice(5)})
+                            </span>
+                          )}
+                        </div>
                       </td>
                       <td className="p-2.5 text-center font-bold">
                         <span
                           className={`px-2 py-0.5 rounded-full text-[10px] ${
-                            rec.status.includes('متأخر')
+                            rec.status.includes('تعبئة')
+                              ? 'bg-rose-100 text-rose-800 dark:bg-rose-950 dark:text-rose-300'
+                              : rec.status.includes('متأخر')
                               ? 'bg-amber-100 text-amber-800 dark:bg-amber-950 dark:text-amber-300'
                               : 'bg-emerald-100 text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300'
                           }`}
@@ -4411,6 +4701,61 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
               >
                 <Check className="w-4 h-4" />
                 <span>تم، اعتماد وتطبيق الحضور</span>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* Dedicated Smart AI Biometric Attendance Auditor Modal */}
+      {showAiAuditModal && (
+        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-white dark:bg-slate-800 rounded-3xl max-w-3xl w-full p-6 space-y-4 border border-slate-200 dark:border-slate-700 shadow-2xl max-h-[92vh] flex flex-col dir-rtl text-right overflow-y-auto">
+            <div className="flex items-center justify-between pb-3 border-b border-slate-100 dark:border-slate-700/60">
+              <div className="flex items-center gap-2.5">
+                <div className="w-10 h-10 rounded-2xl bg-gradient-to-br from-indigo-600 to-violet-600 text-white flex items-center justify-center shadow-sm">
+                  <ShieldCheck className="w-5 h-5" />
+                </div>
+                <div>
+                  <h3 className="font-extrabold text-sm text-slate-900 dark:text-white">
+                    المدقق الذكي لحركات البصمة والورديات
+                  </h3>
+                  <p className="text-xs text-slate-500 dark:text-slate-400">
+                    مراجعة شاملة لكشف الحضور واكتشاف الورديات المتصلة والأخطاء الخفية وتصحيحها بضغطة زر
+                  </p>
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowAiAuditModal(false)}
+                className="p-1.5 rounded-xl hover:bg-slate-100 dark:hover:bg-slate-700 text-slate-400 hover:text-slate-600 dark:hover:text-slate-200 transition-colors cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <AttendanceAiAuditPanel
+              result={aiAuditResult}
+              isLoading={isAiAuditing}
+              error={aiAuditError}
+              appliedFixIds={appliedFixIds}
+              onRetry={() =>
+                void runAiAttendanceAudit(
+                  attendance,
+                  lastAuditFileNames,
+                  Object.keys(lastRawPunchesByEmp).length > 0 ? lastRawPunchesByEmp : undefined
+                )
+              }
+              onApplyFix={handleApplyAiFix}
+            />
+
+            <div className="pt-3 border-t border-slate-100 dark:border-slate-700/60 flex justify-end">
+              <button
+                type="button"
+                onClick={() => setShowAiAuditModal(false)}
+                className="px-5 py-2 rounded-xl bg-slate-800 hover:bg-slate-900 dark:bg-slate-700 dark:hover:bg-slate-600 text-white font-bold text-xs cursor-pointer"
+              >
+                إغلاق
               </button>
             </div>
           </div>

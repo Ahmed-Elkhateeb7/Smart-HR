@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import {
+  buildAttendanceAuditDigest,
   calculateRotatedShiftNumber,
   deduplicatePunches,
   evaluateAllAttendanceRecords,
@@ -404,6 +405,119 @@ test('8. Weekly rotation 3 -> 2 -> 1 -> 3 across Dec->Jan, Friday rules, and inf
   assert.equal(inferredBatch[0].shiftNumber, 2);
   assert.equal(inferredBatch[0].isInferredShift, true);
   assert.equal(inferredBatch[0].needsReview, true);
+});
+
+// 9. Employee 191 (LABELED in/out, exact same timestamp 08:00, reversed order)
+test('9. Emp 191 labeled back-to-back Fri Shift 2 (20:00->08:00 Sat) + Sat Shift 1 (08:00->16:00) even with 60m dedupe', () => {
+  const emp = makeEmp({ id: 'emp-191', employeeCode: '191', name: 'موظف 191', anchorShiftNumber: 1, anchorWeekDate: '2026-10-31' });
+  // Intentionally place 'in' before 'out' at 2026-11-07 08:00 and use a 60m dedupe window!
+  const punches = [
+    makePunch('2026-11-06', '20:00', 'in'),
+    makePunch('2026-11-07', '08:00', 'in'),
+    makePunch('2026-11-07', '08:00', 'out'),
+    makePunch('2026-11-07', '16:00', 'out'),
+  ];
+
+  const dedup = deduplicatePunches(punches, 60);
+  assert.equal(dedup.punches.length, 4, 'Opposite punch types (out vs in) must NEVER be deduplicated');
+  assert.equal(dedup.punches[1].punchType, 'out', 'Same-timestamp out must sort before in');
+  assert.equal(dedup.punches[2].punchType, 'in', 'Same-timestamp in must follow out');
+
+  const records = pairEmployeePunches(punches, emp, initialShifts, {
+    ...initialCompanySettings,
+    duplicatePunchWindowMinutes: 60,
+  });
+  assert.equal(records.length, 2, 'Expected 2 clean records: Friday Shift 2 + Saturday Shift 1');
+
+  const fri = records[0];
+  assert.equal(fri.date, '2026-11-06');
+  assert.equal(fri.checkIn, '20:00');
+  assert.equal(fri.checkOut, '08:00');
+  assert.equal(fri.checkOutDate, '2026-11-07');
+  assert.equal(fri.shiftNumber, 'friday_2');
+  assert.equal(fri.crossMidnight, true);
+  assert.equal(fri.isDoubleShift, true);
+  assert.equal(fri.actualWorkedHours, 12);
+  assert.equal(fri.fridayOvertimeHours, 12);
+  assert.equal(fri.status, 'present');
+
+  const sat = records[1];
+  assert.equal(sat.date, '2026-11-07');
+  assert.equal(sat.checkIn, '08:00');
+  assert.equal(sat.checkOut, '16:00');
+  assert.equal(sat.checkOutDate, '2026-11-07');
+  assert.equal(sat.shiftNumber, 1);
+  assert.equal(sat.isDoubleShift, true);
+  assert.equal(sat.actualWorkedHours, 8);
+  assert.equal(sat.delayMinutes, 0);
+  assert.equal(sat.earlyLeaveMinutes, 0);
+  assert.equal(sat.status, 'present');
+});
+
+// 10. Employee 191 (LABELED in/out with 2-minute gap: 08:00 out -> 08:02 in)
+test('10. Emp 191 back-to-back with 08:00 out and 08:02 in keeps both punches under 5m or 60m dedupe', () => {
+  const emp = makeEmp({ id: 'emp-191', employeeCode: '191', name: 'موظف 191' });
+  const punches = [
+    makePunch('2026-11-06', '20:00', 'in'),
+    makePunch('2026-11-07', '08:00', 'out'),
+    makePunch('2026-11-07', '08:02', 'in'),
+    makePunch('2026-11-07', '16:00', 'out'),
+  ];
+  const records = pairEmployeePunches(punches, emp, initialShifts, {
+    ...initialCompanySettings,
+    duplicatePunchWindowMinutes: 60,
+  });
+  assert.equal(records.length, 2);
+  assert.equal(records[0].date, '2026-11-06');
+  assert.equal(records[0].checkIn, '20:00');
+  assert.equal(records[0].checkOut, '08:00');
+  assert.equal(records[0].checkOutDate, '2026-11-07');
+  assert.equal(records[1].date, '2026-11-07');
+  assert.equal(records[1].checkIn, '08:02');
+  assert.equal(records[1].checkOut, '16:00');
+  assert.equal(records[1].delayMinutes, 0);
+});
+
+// 11. Employee 191 (UNLABELED single turnaround punch: 20:00 -> 08:00 -> 16:00)
+test('11. Emp 191 unlabeled single 08:00 turnaround punch splits into Fri 20:00->08:00 + Sat 08:00->16:00', () => {
+  const emp = makeEmp({ id: 'emp-191', employeeCode: '191', name: 'موظف 191' });
+  const punches = [
+    makePunch('2026-11-06', '20:00'),
+    makePunch('2026-11-07', '08:00'),
+    makePunch('2026-11-07', '16:00'),
+  ];
+  const records = pairEmployeePunches(punches, emp, initialShifts, initialCompanySettings);
+  assert.equal(records.length, 2, 'Single turnaround 08:00 punch must close Fri and open Sat');
+  assert.equal(records[0].date, '2026-11-06');
+  assert.equal(records[0].checkIn, '20:00');
+  assert.equal(records[0].checkOut, '08:00');
+  assert.equal(records[0].checkOutDate, '2026-11-07');
+  assert.equal(records[0].fridayOvertimeHours, 12);
+  assert.equal(records[1].date, '2026-11-07');
+  assert.equal(records[1].checkIn, '08:00');
+  assert.equal(records[1].checkOut, '16:00');
+  assert.equal(records[1].actualWorkedHours, 8);
+  assert.equal(records[1].isDoubleShift, true);
+  assert.equal(records[1].needsReview, true, 'Dual-use punch must be flagged for HR confirmation');
+});
+
+// 12. Audit digest flags back-to-back shifts & preserves raw punch evidence
+test('12. buildAttendanceAuditDigest prioritizes back-to-back shifts with raw punches', () => {
+  const emp = makeEmp({ id: 'emp-191', employeeCode: '191', name: 'موظف 191' });
+  const punches = [
+    makePunch('2026-11-06', '20:00', 'in'),
+    makePunch('2026-11-07', '08:00', 'out'),
+    makePunch('2026-11-07', '08:00', 'in'),
+    makePunch('2026-11-07', '16:00', 'out'),
+  ];
+  const records = pairEmployeePunches(punches, emp, initialShifts, initialCompanySettings);
+  const digest = buildAttendanceAuditDigest(records, [emp], { '191': punches });
+  assert.equal(digest.doubleShiftCount, 2);
+  assert.equal(digest.flaggedEmployeesCount, 1);
+  assert.equal(digest.cases.length, 1);
+  assert.equal(digest.cases[0].employeeCode, '191');
+  assert.equal(digest.cases[0].rawPunches.length, 4);
+  assert(digest.cases[0].flags.includes('back_to_back'));
 });
 
 console.log(`\nALL ${passed} ATTENDANCE ENGINE TEST SUITES PASSED!`);

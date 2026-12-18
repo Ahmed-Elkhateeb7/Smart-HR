@@ -457,6 +457,185 @@ ${jobDescriptionText}
   }
 });
 
+// AI Endpoint 5: Intelligent Biometric Attendance Auditor (Interactions API with gemini-helium)
+app.post('/api/ai/review-attendance', async (req, res) => {
+  try {
+    const { fileNames = [], digest, rulesSummary = '' } = req.body || {};
+
+    if (!digest || typeof digest !== 'object') {
+      return res.status(400).json({
+        error: 'لم يتم إرسال ملخص حركات البصمة للمراجعة.',
+      });
+    }
+
+    const ai = getGemini();
+    if (!ai) {
+      return res.status(503).json({
+        error:
+          'مفتاح GEMINI_API_KEY غير مُعرّف على الخادم. يرجى إضافته في Settings > Secrets لتشغيل المراجعة الذكية لحركات البصمة.',
+      });
+    }
+
+    const systemInstruction = `أنت مدقق موارد بشرية وأنظمة بصمة خبير جداً (Senior HR Biometric Attendance Auditor).
+مهمتك: مراجعة حركات البصمة الخام (in/out/auto) ومقارنتها بالسجلات التي حسبها النظام، واكتشاف أي أخطاء منطقية خفية أو حالات معقدة أو غير طبيعية وتقديم شرح عربي واضح وحل عملي دقيق لكل حالة (مثل المراجعة الدقيقة للخبير البشري).
+
+قواعد العمل والورديات الرسمية في الشركة:
+1. الأيام العادية (السبت إلى الخميس):
+   - الوردية 1: 08:00 إلى 16:00 (8 ساعات)
+   - الوردية 2: 16:00 إلى 23:00 (7 ساعات)
+   - الوردية 3: 23:00 إلى 08:00 صباح اليوم التالي (9 ساعات، عابرة لمنتصف الليل وتُسجَّل بتاريخ يوم الدخول مع checkOutDate في اليوم التالي)
+2. يوم الجمعة (نظام خاص، ورديتان × 12 ساعة):
+   - وردية الجمعة 1: 08:00 إلى 20:00
+   - وردية الجمعة 2: 20:00 إلى 08:00 صباح السبت (عابرة لمنتصف الليل وتُسجَّل بتاريخ الجمعة مع checkOutDate يوم السبت)
+3. التدوير الأسبوعي (الأسبوع يبدأ السبت وينتهي الجمعة):
+   - الوردية 3 ← الوردية 2 ← الوردية 1 ← الوردية 3
+   - أهلية الجمعة: موظف الوردية 1 يعمل جمعة 2 (20:00-08:00)، موظف الوردية 2 يعمل جمعة 1 (08:00-20:00).
+4. حالات حرجة يجب الانتباه لها بدقة:
+   - تبديل الوردية المتصل بدون فاصل (Back-to-Back / Double Shift): مثال شهير جداً هو موظف اشتغل الجمعة وردية 2 (20:00←08:00 السبت) ثم عمل مباشرة وردية السبت 1 (08:00←16:00). تأكد أن الخروج الساعة 08:00 أُغلق به سجل الجمعة، وأن الدخول 08:00 فُتح به سجل السبت حتى 16:00 دون حذف أو دمج خاطئ.
+   - البصمة المزدوجة (Single turnaround punch): عندما لا يحتوي الملف الخام على عمود in/out فتُستخدم بصمة 08:00 لإغلاق وردية الليل وفتح وردية الصباح معاً — يجب توضيحها بوضوح وطلب تأكيد HR.
+   - البصمات المكررة خلال دقائق (double tap) vs بصمتين متعاكستين (out ثم in) لا يجوز حذفهما.
+   - نقص بصمة دخول أو خروج ("غير مسجل تعبئة") وساعات غير طبيعية (> 13 ساعة أو < 3 ساعات) أو إضافي كبير معلّق للمراجعة.
+
+تعليمات المخرجات:
+- التزم التزاماً تاماً بالهيكل JSON المطلوب.
+- اكتب كل الشروحات والملخصات باللغة العربية المهنية المختصرة والواضحة جداً.
+- اجعل can_auto_fix = true فقط عندما يكون لديك تصحيح زمني مؤكد ومباشر من حركات البصمة الخام (مع تعبئة fix_patch بدقة بصيغة YYYY-MM-DD و HH:MM). وإلا اجعل can_auto_fix = false.
+- لا تكرر الحالات السليمة بلا داعي؛ ركّز على الحالات ذات القيمة الفعلية للمراجع (بحد أقصى 20 حالة مرتبة من الأهم إلى الأقل أهمية).
+- إذا كانت البيانات سليمة تماماً ولا توجد أخطاء منطقية، اجعل overall_health = "clean" و anomalies = [].`;
+
+    const payloadText = `ملفات الحضور المرفوعة: ${Array.isArray(fileNames) && fileNames.length > 0 ? fileNames.join('، ') : 'بيانات الجدول الحالي'}
+${rulesSummary ? `إعدادات إضافية:\n${rulesSummary}\n` : ''}
+الإحصائيات العامة:
+- إجمالي السجلات المحسوبة: ${digest.totalRecords ?? 0}
+- إجمالي الموظفين: ${digest.totalEmployees ?? 0}
+- إجمالي حركات البصمة الخام: ${digest.totalRawPunches ?? 0}
+- البصمات المكررة المصفّاة: ${digest.totalDuplicatesRemoved ?? 0}
+- سجلات ناقصة البصمة: ${digest.incompleteCount ?? 0}
+- ورديات متصلة / مزدوجة (Back-to-Back): ${digest.doubleShiftCount ?? 0}
+- ورديات عابرة لمنتصف الليل: ${digest.crossMidnightCount ?? 0}
+- إضافي كبير معلّق للمراجعة: ${digest.largeOvertimeCount ?? 0}
+- ساعات غير طبيعية (>13 أو <3 س): ${digest.abnormalHoursCount ?? 0}
+- عدد الموظفين المحددين للمراجعة: ${digest.flaggedEmployeesCount ?? 0}
+
+الحالات التفصيلية (بصمات خام + السجلات الناتجة):
+${JSON.stringify(digest.cases || [], null, 2)}`;
+
+    const interaction = await ai.interactions.create({
+      model: 'gemini-helium',
+      system_instruction: systemInstruction,
+      input: payloadText,
+      store: false,
+      generation_config: {
+        thinking_level: 'medium',
+      },
+      response_format: {
+        type: 'text',
+        mime_type: 'application/json',
+        schema: {
+          type: 'object',
+          properties: {
+            overall_health: {
+              type: 'string',
+              enum: ['clean', 'warnings', 'issues_found'],
+            },
+            audit_summary: { type: 'string' },
+            key_insights: {
+              type: 'array',
+              items: { type: 'string' },
+            },
+            anomalies: {
+              type: 'array',
+              items: {
+                type: 'object',
+                properties: {
+                  id: { type: 'string' },
+                  employee_code: { type: 'string' },
+                  employee_name: { type: 'string' },
+                  date: { type: 'string' },
+                  severity: { type: 'string', enum: ['info', 'warning', 'critical'] },
+                  category: {
+                    type: 'string',
+                    enum: [
+                      'back_to_back',
+                      'cross_midnight',
+                      'duplicate_punches',
+                      'missing_punch',
+                      'shift_mismatch',
+                      'abnormal_hours',
+                      'large_overtime',
+                      'friday_rule',
+                      'other',
+                    ],
+                  },
+                  title: { type: 'string' },
+                  explanation: { type: 'string' },
+                  raw_punches_summary: { type: 'string' },
+                  suggested_action: { type: 'string' },
+                  can_auto_fix: { type: 'boolean' },
+                  fix_patch: {
+                    type: 'object',
+                    properties: {
+                      action: { type: 'string', enum: ['update', 'add', 'delete'] },
+                      target_date: { type: 'string' },
+                      check_in: { type: 'string' },
+                      check_out: { type: 'string' },
+                      check_out_date: { type: 'string' },
+                      shift_name: { type: 'string' },
+                      note: { type: 'string' },
+                    },
+                    required: ['action', 'target_date', 'check_in', 'check_out', 'note'],
+                  },
+                },
+                required: [
+                  'id',
+                  'employee_code',
+                  'employee_name',
+                  'date',
+                  'severity',
+                  'category',
+                  'title',
+                  'explanation',
+                  'raw_punches_summary',
+                  'suggested_action',
+                  'can_auto_fix',
+                ],
+              },
+            },
+          },
+          required: ['overall_health', 'audit_summary', 'key_insights', 'anomalies'],
+        },
+      },
+    });
+
+    const rawText = interaction.output_text?.trim() || '';
+    if (!rawText) {
+      return res.status(502).json({
+        error: 'لم يُرجع نموذج الذكاء الاصطناعي نتيجة صالحة. يرجى المحاولة مرة أخرى.',
+      });
+    }
+
+    const parsed = JSON.parse(rawText);
+    return res.json({
+      overall_health: parsed.overall_health || 'warnings',
+      audit_summary: String(parsed.audit_summary || ''),
+      analyzed_employees_count: Number(digest.totalEmployees) || 0,
+      analyzed_records_count: Number(digest.totalRecords) || 0,
+      key_insights: Array.isArray(parsed.key_insights)
+        ? parsed.key_insights.map((x: unknown) => String(x)).filter(Boolean)
+        : [],
+      anomalies: Array.isArray(parsed.anomalies) ? parsed.anomalies : [],
+      reviewed_at: new Date().toISOString(),
+    });
+  } catch (error: any) {
+    console.error('Error in /api/ai/review-attendance:', error);
+    return res.status(500).json({
+      error: error?.message
+        ? `تعذر إتمام المراجعة الذكية لحركات البصمة: ${error.message}`
+        : 'حدث خطأ أثناء المراجعة الذكية لحركات البصمة.',
+    });
+  }
+});
+
 // Mobile Attendance & Geofencing Endpoints
 function calculateHaversineDistanceServer(lat1: number, lon1: number, lat2: number, lon2: number): number {
   if (isNaN(lat1) || isNaN(lon1) || isNaN(lat2) || isNaN(lon2)) return Infinity;

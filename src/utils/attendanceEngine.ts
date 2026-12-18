@@ -464,7 +464,12 @@ export function getExpectedRegularShiftForEmployeeDate(
 
 /**
  * Deduplicate rapid punches (< duplicatePunchWindowMinutes, default 5 mins).
- * Keeps the earliest punch of each rapid burst and counts removed duplicates per punch.
+ * Critical rules:
+ * 1. Deterministic tie-breaker: at the exact same timestamp, sort 'out' BEFORE 'in'
+ *    so a back-to-back shift handoff (e.g. Friday night 08:00 OUT + Saturday morning 08:00 IN)
+ *    closes the previous shift before opening the next one.
+ * 2. NEVER deduplicate opposite punch types ('out' vs 'in') within the burst window —
+ *    they represent a legitimate shift turnaround, not a double-tap.
  */
 export function deduplicatePunches(
   punches: RawPunchEvent[],
@@ -472,7 +477,12 @@ export function deduplicatePunches(
 ): { punches: (RawPunchEvent & { duplicatesRemovedHere: number })[]; totalRemoved: number } {
   if (!punches || punches.length === 0) return { punches: [], totalRemoved: 0 };
 
-  const sorted = [...punches].sort((a, b) => a.dtMs - b.dtMs);
+  const typePriority = (t?: 'in' | 'out') => (t === 'out' ? 0 : t === 'in' ? 2 : 1);
+  const sorted = [...punches].sort((a, b) => {
+    if (a.dtMs !== b.dtMs) return a.dtMs - b.dtMs;
+    return typePriority(a.punchType) - typePriority(b.punchType);
+  });
+
   const kept: (RawPunchEvent & { duplicatesRemovedHere: number })[] = [];
   let totalRemoved = 0;
 
@@ -483,7 +493,12 @@ export function deduplicatePunches(
     }
     const last = kept[kept.length - 1];
     const diffMins = (p.dtMs - last.dtMs) / 60000;
-    if (diffMins < windowMinutes) {
+    const isOppositeType =
+      last.punchType !== undefined &&
+      p.punchType !== undefined &&
+      last.punchType !== p.punchType;
+
+    if (diffMins < windowMinutes && !isOppositeType) {
       last.duplicatesRemovedHere += 1;
       totalRemoved += 1;
       // Preserve explicit punchType hint if first lacked it
@@ -776,16 +791,64 @@ export function pairEmployeePunches(
       }
 
       let checkOutStr = '-';
+      let matchedOutPunch: (RawPunchEvent & { duplicatesRemovedHere: number }) | null = null;
+      let matchedOutDateStr: string | undefined;
       if (matchedOutIdx !== -1) {
         consumed[matchedOutIdx] = true;
-        checkOutStr = cleanPunches[matchedOutIdx].timeStr;
-        dupCount += cleanPunches[matchedOutIdx].duplicatesRemovedHere;
-        // Consume any intermediate same-night orphan punches between p and matchedOutIdx? Only flag if extra mid-shift punches exist on p.dateStr
+        matchedOutPunch = cleanPunches[matchedOutIdx];
+        checkOutStr = matchedOutPunch.timeStr;
+        matchedOutDateStr = matchedOutPunch.dateStr;
+        dupCount += matchedOutPunch.duplicatesRemovedHere;
       }
 
       const assignedShift = pIsFriday
         ? findShiftByKind(shifts, 'friday_2')
         : findShiftByKind(shifts, 3);
+
+      // Check if this overnight shift ends on nextDayStr morning with a back-to-back handoff:
+      // Scenario A: Explicit next-day 'in' punch closely follows checkout (e.g. Emp 191: Fri 20:00 -> Sat 08:00 out -> Sat 08:00 in -> Sat 16:00 out)
+      // Scenario B: Single turnaround punch at Sat ~08:00 followed by an unconsumed afternoon punch (~16:00) on nextDayStr with NO separate morning 'in'
+      let handoffDualShiftEndIdx = -1;
+      let hasExplicitFollowupIn = false;
+
+      if (matchedOutPunch && matchedOutPunch.dateStr === nextDayStr) {
+        const outMinsVal = parseTimeToMinutes(matchedOutPunch.timeStr) ?? 0;
+        if (outMinsVal >= 5 * 60 && outMinsVal <= 10 * 60 + 30) {
+          for (let k = matchedOutIdx + 1; k < cleanPunches.length; k++) {
+            if (consumed[k]) continue;
+            const np = cleanPunches[k];
+            if (np.dateStr !== nextDayStr) break;
+            const npMins = parseTimeToMinutes(np.timeStr) ?? 0;
+            const gapMins = (np.dtMs - matchedOutPunch.dtMs) / 60000;
+            if (np.punchType === 'in' && gapMins >= 0 && gapMins <= 120) {
+              hasExplicitFollowupIn = true;
+              break;
+            }
+            // No explicit morning 'in': check if next punch is around daytime shift end (12:30..20:30)
+            if (
+              np.punchType !== 'in' &&
+              gapMins >= 4 * 60 &&
+              npMins >= 12 * 60 + 30 &&
+              npMins <= 20 * 60 + 30
+            ) {
+              handoffDualShiftEndIdx = k;
+              break;
+            }
+            if (gapMins > 0 && gapMins < 120) {
+              // Another unconsumed morning punch (e.g. unlabeled 08:08) will open its own shift naturally!
+              hasExplicitFollowupIn = true;
+              break;
+            }
+            break;
+          }
+        }
+      }
+
+      if (hasExplicitFollowupIn && matchedOutPunch) {
+        extraReview.push(
+          `تبديل وردية متصل (Back-to-Back): انتهت هذه الوردية الساعة ${matchedOutPunch.timeStr} يوم ${nextDayStr} وتلتها مباشرة وردية صباحية جديدة لنفس الموظف`
+        );
+      }
 
       const rec = evaluateAttendanceRecord(
         {
@@ -797,6 +860,7 @@ export function pairEmployeePunches(
           date: p.dateStr,
           checkIn: p.timeStr,
           checkOut: checkOutStr,
+          checkOutDate: matchedOutDateStr,
           delayMinutes: 0,
           earlyLeaveMinutes: 0,
           status: checkOutStr === '-' ? 'incomplete' : 'present',
@@ -804,6 +868,7 @@ export function pairEmployeePunches(
           shiftId: assignedShift.id,
           shiftNumber: pIsFriday ? 'friday_2' : 3,
           crossMidnight: true,
+          isDoubleShift: hasExplicitFollowupIn || handoffDualShiftEndIdx !== -1,
           duplicatePunchesRemoved: dupCount,
           reviewReasons: extraReview,
           notes: p.sourceNote || 'تمت المعالجة المنطقية للبصمات',
@@ -814,7 +879,57 @@ export function pairEmployeePunches(
         { inferredWeekShiftMap: inferredWeekMap }
       );
       generatedRecords.push(rec);
+
+      // Scenario B: Synthesize the back-to-back morning shift on nextDayStr sharing the single turnaround punch!
+      if (handoffDualShiftEndIdx !== -1 && matchedOutPunch) {
+        const endPunch = cleanPunches[handoffDualShiftEndIdx];
+        consumed[handoffDualShiftEndIdx] = true;
+        const morningShift = isFridayDate(nextDayStr)
+          ? findShiftByKind(shifts, 'friday_1')
+          : findShiftByKind(shifts, 1);
+
+        const dualRec = evaluateAttendanceRecord(
+          {
+            id: `att-dat-${employee.id}-${nextDayStr}`,
+            employeeId: employee.id,
+            employeeCode: employee.employeeCode,
+            employeeName: employee.name,
+            department: employee.department || 'عام',
+            date: nextDayStr,
+            checkIn: matchedOutPunch.timeStr,
+            checkOut: endPunch.timeStr,
+            checkOutDate: endPunch.dateStr,
+            delayMinutes: 0,
+            earlyLeaveMinutes: 0,
+            status: 'present',
+            shiftName: morningShift.name,
+            shiftId: morningShift.id,
+            shiftNumber: isFridayDate(nextDayStr) ? 'friday_1' : 1,
+            crossMidnight: false,
+            isDoubleShift: true,
+            duplicatePunchesRemoved: endPunch.duplicatesRemovedHere,
+            reviewReasons: [
+              `بصمة مزدوجة (تبديل وردية متصل بدون فاصل): استُخدمت بصمة (${matchedOutPunch.timeStr}) كخروج لوردية ${p.dateStr} الليلية وكدخول لوردية ${nextDayStr} الصباحية (← ${endPunch.timeStr}) — يرجى التحقق`,
+            ],
+            notes: p.sourceNote || 'تبديل وردية متصل (بصمة مزدوجة)',
+          },
+          employee,
+          shifts,
+          settings,
+          { inferredWeekShiftMap: inferredWeekMap, respectManualShift: true }
+        );
+        generatedRecords.push(dualRec);
+      }
     } else {
+      // Check if this daytime shift immediately follows an overnight shift ending today
+      const prevRec = generatedRecords[generatedRecords.length - 1];
+      const isBackToBackFromPrevNight = Boolean(
+        prevRec &&
+          prevRec.crossMidnight &&
+          prevRec.checkOutDate === p.dateStr &&
+          prevRec.checkOut !== '-'
+      );
+
       // Daytime / Evening shift starting on p.dateStr
       // Collect remaining unconsumed punches belonging to THIS shift (same day, or next day < 05:00 if explicit out or no next-day in)
       const sessionIndices: number[] = [];
@@ -827,14 +942,22 @@ export function pairEmployeePunches(
         const qMins = parseTimeToMinutes(q.timeStr) ?? 0;
 
         if (q.dateStr === p.dateStr) {
-          // Stop if q looks like a cross-midnight night shift start AND we already have a checkout punch for this daytime shift
-          const qLooksNightStart =
-            q.punchType === 'in' ||
-            (sessionIndices.length >= 1 && qMins >= 21 * 60 + 30 && weekShiftNum === 1);
-          if (qLooksNightStart && sessionIndices.length >= 1) {
+          // Stop if we already have at least one checkout punch AND hit a new 'in' punch or a night shift start
+          const qLooksNextShiftStart =
+            (sessionIndices.length >= 1 && q.punchType === 'in') ||
+            (sessionIndices.length >= 1 && qMins >= 21 * 60 + 30 && weekShiftNum !== 2);
+          if (qLooksNextShiftStart) {
             break;
           }
+          // Stop if we see an explicit 'out' that completes Shift 1 and q is >= 15:00 followed by another punch later
           sessionIndices.push(j);
+          if (q.punchType === 'out' && hoursDiff >= 4) {
+            // Check if next punch is an 'in' (back-to-back daytime->evening or evening->night)
+            const nextP = cleanPunches[j + 1];
+            if (nextP && nextP.dateStr === p.dateStr && nextP.punchType === 'in') {
+              break;
+            }
+          }
         } else if (q.dateStr === nextDayStr && qMins <= 4 * 60 + 30 && hoursDiff <= 16) {
           // Post-midnight checkout for Shift 2 (16:00->23:00+OT) or Friday Shift 1 (08:00->20:00+OT)
           if (q.punchType !== 'in') {
@@ -847,16 +970,22 @@ export function pairEmployeePunches(
       }
 
       const extraReview: string[] = [];
+      if (isBackToBackFromPrevNight && prevRec) {
+        extraReview.push(
+          `تبديل وردية متصل (Back-to-Back): دخول هذه الوردية (${p.timeStr}) جاء مباشرة بعد انتهاء وردية ${prevRec.date} الليلية (${prevRec.checkIn}←${prevRec.checkOut})`
+        );
+      }
       let checkOutStr = '-';
+      let checkOutDateStr: string | undefined;
 
       if (sessionIndices.length > 0) {
-        // Mark all punches of this day's session consumed
         const lastIdx = sessionIndices[sessionIndices.length - 1];
         for (const sIdx of sessionIndices) {
           consumed[sIdx] = true;
           dupCount += cleanPunches[sIdx].duplicatesRemovedHere;
         }
         checkOutStr = cleanPunches[lastIdx].timeStr;
+        checkOutDateStr = cleanPunches[lastIdx].dateStr;
         if (sessionIndices.length > 1) {
           extraReview.push(
             `تعدد بصمات في نفس اليوم (${sessionIndices.length + 1} بصمات بعد التصفية) - يرجى المراجعة`
@@ -874,10 +1003,12 @@ export function pairEmployeePunches(
           date: p.dateStr,
           checkIn: p.timeStr,
           checkOut: checkOutStr,
+          checkOutDate: checkOutDateStr,
           delayMinutes: 0,
           earlyLeaveMinutes: 0,
           status: checkOutStr === '-' ? 'incomplete' : 'present',
           shiftName: '',
+          isDoubleShift: isBackToBackFromPrevNight,
           duplicatePunchesRemoved: dupCount,
           reviewReasons: extraReview,
           notes: p.sourceNote || 'تمت المعالجة المنطقية للبصمات',
@@ -1333,12 +1464,21 @@ export function evaluateAttendanceRecord(
 
   const reasons = Array.from(reviewSet);
 
+  const isCrossMidnightResult = crossesMidnight || checkOutAbs >= 1440 || outMins < inMins;
+  const computedCheckOutDate =
+    rec.checkOutDate && parseYMDLocal(rec.checkOutDate)
+      ? rec.checkOutDate
+      : dateStr && isCrossMidnightResult
+      ? addDaysYMD(dateStr, 1)
+      : dateStr;
+
   return {
     ...rec,
     employeeCode: employee?.employeeCode || rec.employeeCode || stripEmpPrefix(rec.employeeId),
     dayNameAr,
     checkIn,
     checkOut,
+    checkOutDate: computedCheckOutDate,
     delayMinutes,
     earlyLeaveMinutes,
     status: nextStatus,
@@ -1359,7 +1499,7 @@ export function evaluateAttendanceRecord(
     needsReview: reasons.length > 0,
     reviewReasons: reasons,
     reviewNotes: reasons.join(' | '),
-    crossMidnight: crossesMidnight || outMins < inMins,
+    crossMidnight: isCrossMidnightResult,
   };
 }
 
@@ -1495,3 +1635,224 @@ export function buildMonthlyEmployeeSummaries(
     a.employeeName.localeCompare(b.employeeName, 'ar')
   );
 }
+
+export interface AuditEmployeeCase {
+  employeeCode: string;
+  employeeName: string;
+  anchorShiftNumber?: 1 | 2 | 3;
+  anchorWeekDate?: string;
+  rawPunches: { date: string; time: string; type: 'in' | 'out' | 'auto' }[];
+  computedRecords: {
+    date: string;
+    dayNameAr: string;
+    checkIn: string;
+    checkOut: string;
+    checkOutDate?: string;
+    shiftName: string;
+    actualWorkedHours: number;
+    status: string;
+    crossMidnight: boolean;
+    isDoubleShift: boolean;
+    delayMinutes: number;
+    earlyLeaveMinutes: number;
+    regularOvertimeHours: number;
+    fridayOvertimeHours: number;
+    pendingLargeOvertimeHours: number;
+    duplicatePunchesRemoved: number;
+    reviewReasons: string[];
+  }[];
+  flags: string[];
+}
+
+export interface AttendanceAuditDigest {
+  totalRecords: number;
+  totalEmployees: number;
+  totalRawPunches: number;
+  totalDuplicatesRemoved: number;
+  incompleteCount: number;
+  doubleShiftCount: number;
+  crossMidnightCount: number;
+  largeOvertimeCount: number;
+  abnormalHoursCount: number;
+  flaggedEmployeesCount: number;
+  cases: AuditEmployeeCase[];
+}
+
+/**
+ * Compresses an entire attendance batch + optional raw punch timelines into
+ * the prioritized anomalous/interesting cases for server-side Gemini AI review.
+ */
+export function buildAttendanceAuditDigest(
+  records: AttendanceRecord[],
+  employees: Employee[] = [],
+  rawPunchesByEmpCode?: Record<string, RawPunchEvent[]>,
+  maxCases: number = 35
+): AttendanceAuditDigest {
+  const safeRecords = Array.isArray(records) ? records : [];
+  let incompleteCount = 0;
+  let doubleShiftCount = 0;
+  let crossMidnightCount = 0;
+  let largeOvertimeCount = 0;
+  let abnormalHoursCount = 0;
+  let totalDuplicatesRemoved = 0;
+
+  const byEmp = new Map<
+    string,
+    {
+      employeeCode: string;
+      employeeName: string;
+      emp?: Employee;
+      records: AttendanceRecord[];
+      flags: Set<string>;
+      priorityScore: number;
+    }
+  >();
+
+  for (const r of safeRecords) {
+    const matched = matchEmployeeForRecord(r.employeeId, r.employeeName, employees);
+    const code = matched?.employeeCode || r.employeeCode || stripEmpPrefix(r.employeeId) || r.employeeName;
+    if (!byEmp.has(code)) {
+      byEmp.set(code, {
+        employeeCode: code,
+        employeeName: matched?.name || r.employeeName,
+        emp: matched,
+        records: [],
+        flags: new Set(),
+        priorityScore: 0,
+      });
+    }
+    const bucket = byEmp.get(code)!;
+    bucket.records.push(r);
+
+    if (r.status === 'incomplete' || r.checkIn === '-' || r.checkOut === '-') {
+      incompleteCount++;
+      bucket.flags.add('missing_punch');
+      bucket.priorityScore += 4;
+    }
+    if (r.isDoubleShift) {
+      doubleShiftCount++;
+      bucket.flags.add('back_to_back');
+      bucket.priorityScore += 6;
+    }
+    if (r.crossMidnight) {
+      crossMidnightCount++;
+      bucket.flags.add('cross_midnight');
+      bucket.priorityScore += 1;
+    }
+    if ((r.pendingLargeOvertimeHours || 0) > 0) {
+      largeOvertimeCount++;
+      bucket.flags.add('large_overtime');
+      bucket.priorityScore += 4;
+    }
+    if ((r.actualWorkedHours || 0) > 13 || ((r.actualWorkedHours || 0) > 0 && (r.actualWorkedHours || 0) < 3)) {
+      abnormalHoursCount++;
+      bucket.flags.add('abnormal_hours');
+      bucket.priorityScore += 5;
+    }
+    if ((r.duplicatePunchesRemoved || 0) > 0) {
+      totalDuplicatesRemoved += r.duplicatePunchesRemoved || 0;
+      bucket.flags.add('duplicate_punches');
+      bucket.priorityScore += 2;
+    }
+    if (r.needsReview) {
+      bucket.flags.add('needs_review');
+      bucket.priorityScore += 2;
+    }
+  }
+
+  let totalRawPunches = 0;
+  if (rawPunchesByEmpCode) {
+    Object.values(rawPunchesByEmpCode).forEach((arr) => {
+      totalRawPunches += arr?.length || 0;
+    });
+  }
+
+  const allBuckets = Array.from(byEmp.values());
+
+  // Also detect consecutive-day tight turnarounds (< 2 hours between prev checkOutDate/checkOut and next checkIn)
+  for (const bucket of allBuckets) {
+    bucket.records.sort((a, b) => a.date.localeCompare(b.date) || a.checkIn.localeCompare(b.checkIn));
+    for (let i = 1; i < bucket.records.length; i++) {
+      const prev = bucket.records[i - 1];
+      const curr = bucket.records[i];
+      if (prev.checkOut && prev.checkOut !== '-' && curr.checkIn && curr.checkIn !== '-') {
+        const prevEndDate = prev.checkOutDate || (prev.crossMidnight ? addDaysYMD(prev.date, 1) : prev.date);
+        const pd = parseYMDLocal(prevEndDate);
+        const cd = parseYMDLocal(curr.date);
+        const pm = parseTimeToMinutes(prev.checkOut);
+        const cm = parseTimeToMinutes(curr.checkIn);
+        if (pd && cd && pm !== null && cm !== null) {
+          const gapMins = (cd.utcMs + cm * 60000 - (pd.utcMs + pm * 60000)) / 60000;
+          if (gapMins >= -60 && gapMins <= 120) {
+            bucket.flags.add('back_to_back');
+            bucket.priorityScore += 6;
+          }
+        }
+      }
+    }
+  }
+
+  const flaggedBuckets = allBuckets
+    .filter((b) => b.priorityScore > 0)
+    .sort((a, b) => b.priorityScore - a.priorityScore);
+
+  const selected = (flaggedBuckets.length > 0 ? flaggedBuckets : allBuckets).slice(0, maxCases);
+
+  const cases: AuditEmployeeCase[] = selected.map((b) => {
+    const rawList =
+      rawPunchesByEmpCode?.[b.employeeCode] ||
+      (b.emp?.id ? rawPunchesByEmpCode?.[b.emp.id] : undefined) ||
+      [];
+    const trimmedRaw = [...rawList]
+      .sort((x, y) => x.dtMs - y.dtMs)
+      .slice(0, 60)
+      .map((p) => ({
+        date: p.dateStr,
+        time: p.timeStr,
+        type: (p.punchType || 'auto') as 'in' | 'out' | 'auto',
+      }));
+
+    return {
+      employeeCode: b.employeeCode,
+      employeeName: b.employeeName,
+      anchorShiftNumber: b.emp?.anchorShiftNumber,
+      anchorWeekDate: b.emp?.anchorWeekDate,
+      rawPunches: trimmedRaw,
+      computedRecords: b.records.slice(0, 40).map((r) => ({
+        date: r.date,
+        dayNameAr: r.dayNameAr || getArabicDayName(r.date),
+        checkIn: r.checkIn,
+        checkOut: r.checkOut,
+        checkOutDate: r.checkOutDate,
+        shiftName: r.shiftName || '',
+        actualWorkedHours: r.actualWorkedHours || 0,
+        status: r.status,
+        crossMidnight: Boolean(r.crossMidnight),
+        isDoubleShift: Boolean(r.isDoubleShift),
+        delayMinutes: r.delayMinutes || 0,
+        earlyLeaveMinutes: r.earlyLeaveMinutes || 0,
+        regularOvertimeHours: r.regularOvertimeHours || 0,
+        fridayOvertimeHours: r.fridayOvertimeHours || 0,
+        pendingLargeOvertimeHours: r.pendingLargeOvertimeHours || 0,
+        duplicatePunchesRemoved: r.duplicatePunchesRemoved || 0,
+        reviewReasons: r.reviewReasons || [],
+      })),
+      flags: Array.from(b.flags),
+    };
+  });
+
+  return {
+    totalRecords: safeRecords.length,
+    totalEmployees: allBuckets.length,
+    totalRawPunches,
+    totalDuplicatesRemoved,
+    incompleteCount,
+    doubleShiftCount,
+    crossMidnightCount,
+    largeOvertimeCount,
+    abnormalHoursCount,
+    flaggedEmployeesCount: flaggedBuckets.length,
+    cases,
+  };
+}
+

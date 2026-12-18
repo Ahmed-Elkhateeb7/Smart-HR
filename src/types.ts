@@ -101,6 +101,10 @@ export interface AttendanceRecord {
   reviewNotes?: string;
   duplicatePunchesRemoved?: number;
   crossMidnight?: boolean;
+  checkOutDate?: string; // YYYY-MM-DD (تاريخ الخروج الفعلي للورديات الليلية العابرة لمنتصف الليل)
+  isDoubleShift?: boolean; // تبديل وردية متصل بدون فاصل (Back-to-Back / Turnaround)
+  aiAuditStatus?: 'ok' | 'warning' | 'critical';
+  aiAuditNote?: string;
   notes?: string;
   // GPS & Mobile Geofence tracking fields
   userLat?: number;
@@ -115,6 +119,50 @@ export interface AttendanceRecord {
   checkOutLat?: number;
   checkOutLng?: number;
   checkOutDistance?: number;
+}
+
+export interface AttendanceAuditFixPatch {
+  action: 'update' | 'add' | 'delete';
+  target_date: string; // YYYY-MM-DD
+  check_in: string; // HH:MM or '-'
+  check_out: string; // HH:MM or '-'
+  check_out_date?: string; // YYYY-MM-DD
+  shift_name?: string;
+  note: string;
+}
+
+export interface AttendanceAuditAnomaly {
+  id: string;
+  employee_code: string;
+  employee_name: string;
+  date: string;
+  severity: 'info' | 'warning' | 'critical';
+  category:
+    | 'back_to_back'
+    | 'cross_midnight'
+    | 'duplicate_punches'
+    | 'missing_punch'
+    | 'shift_mismatch'
+    | 'abnormal_hours'
+    | 'large_overtime'
+    | 'friday_rule'
+    | 'other';
+  title: string;
+  explanation: string;
+  raw_punches_summary: string;
+  suggested_action: string;
+  can_auto_fix: boolean;
+  fix_patch?: AttendanceAuditFixPatch;
+}
+
+export interface AttendanceAuditResult {
+  overall_health: 'clean' | 'warnings' | 'issues_found';
+  audit_summary: string;
+  analyzed_employees_count: number;
+  analyzed_records_count: number;
+  key_insights: string[];
+  anomalies: AttendanceAuditAnomaly[];
+  reviewed_at: string;
 }
 
 export interface Shift {
