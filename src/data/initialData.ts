@@ -122,6 +122,7 @@ export const initialCompanySettings: CompanySettings = {
   fridayOvertimeMode: 'all_hours_friday_ot',
   fridayBaseHours: 8,
   fridayOvertimeRate: 2.0,
+  fridayFlatRate: 0,
   fridayNightSplitAtMidnight: false,
   shift3FridayRule: 'review',
   defaultAnchorWeekDate: '2026-01-03',

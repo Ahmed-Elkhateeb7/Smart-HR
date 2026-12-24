@@ -19,17 +19,24 @@ export const PayslipModal: React.FC<PayslipModalProps> = ({
 
   const overtimeHoursDay = payrollRecord.overtimeHoursDay || 0;
   const overtimeHoursNight = payrollRecord.overtimeHoursNight || 0;
-  const fridayOvertimeHours = payrollRecord.fridayOvertimeHours || 0;
+  const fridayDaysWorked = payrollRecord.fridayDaysWorked || 0;
+  const fridayOvertime = payrollRecord.fridayOvertime || 0;
+  const absenceDays = payrollRecord.absenceDays || 0;
+  const absenceDeduction = payrollRecord.absenceDeduction || 0;
+  const otherAllowances = payrollRecord.otherAllowances || 0;
   const bonus = payrollRecord.bonus || 0;
 
   const totalEarnings =
     payrollRecord.baseSalary +
     payrollRecord.allowances +
+    otherAllowances +
     payrollRecord.overtimePay +
+    fridayOvertime +
     bonus;
   const totalDeductions =
     payrollRecord.deductions +
     payrollRecord.latePenaltyDeduction +
+    absenceDeduction +
     payrollRecord.loanInstallment +
     payrollRecord.socialInsurance;
 
@@ -135,6 +142,14 @@ export const PayslipModal: React.FC<PayslipModalProps> = ({
                 {payrollRecord.approvalDate || new Date().toISOString().split('T')[0]}
               </span>
             </div>
+            <div>
+              <span className="text-[10px] text-slate-400 block">
+                أيام الغياب / الجمعة:
+              </span>
+              <span className="font-bold text-slate-800">
+                غياب: {absenceDays} يوم • جمعة: {fridayDaysWorked} يوم
+              </span>
+            </div>
           </div>
 
           {/* Table Breakdown */}
@@ -152,10 +167,34 @@ export const PayslipModal: React.FC<PayslipModalProps> = ({
                   </span>
                 </div>
                 <div className="flex justify-between">
-                  <span className="text-slate-600">الحوافز والبدلات:</span>
+                  <span className="text-slate-600">البدلات الثابتة:</span>
                   <span className="font-bold text-emerald-600">
                     +{payrollRecord.allowances.toLocaleString()}{" "}
                     {currencySymbol}
+                  </span>
+                </div>
+                {otherAllowances > 0 && (
+                  <div className="flex justify-between">
+                    <span className="text-slate-600">بدلات أخرى:</span>
+                    <span className="font-bold text-emerald-600">
+                      +{otherAllowances.toLocaleString()} {currencySymbol}
+                    </span>
+                  </div>
+                )}
+                {bonus > 0 && (
+                  <div className="flex justify-between">
+                    <span className="text-slate-600">الحوافز والمكافآت:</span>
+                    <span className="font-bold text-emerald-600">
+                      +{bonus.toLocaleString()} {currencySymbol}
+                    </span>
+                  </div>
+                )}
+                <div className="flex justify-between">
+                  <span className="text-slate-600">
+                    إضافي الجمعة ({fridayDaysWorked} {fridayDaysWorked === 1 ? "يوم" : "أيام"}):
+                  </span>
+                  <span className="font-bold text-emerald-700">
+                    +{fridayOvertime.toLocaleString()} {currencySymbol}
                   </span>
                 </div>
                 {overtimeHoursDay > 0 && (
@@ -192,26 +231,8 @@ export const PayslipModal: React.FC<PayslipModalProps> = ({
                     </span>
                   </div>
                 )}
-                {fridayOvertimeHours > 0 && (
-                  <div className="flex justify-between">
-                    <span className="text-slate-600">
-                      إضافي يوم الجمعة ({fridayOvertimeHours} س ×{" "}
-                      {payrollRecord.fridayOvertimeRate || 2.0}):
-                    </span>
-                    <span className="font-bold text-emerald-600">
-                      +
-                      {Math.round(
-                        fridayOvertimeHours *
-                          (payrollRecord.baseSalary / 240) *
-                          (payrollRecord.fridayOvertimeRate || 2.0),
-                      ).toLocaleString()}{" "}
-                      {currencySymbol}
-                    </span>
-                  </div>
-                )}
                 {overtimeHoursDay === 0 &&
                   overtimeHoursNight === 0 &&
-                  fridayOvertimeHours === 0 &&
                   payrollRecord.overtimePay > 0 && (
                     <div className="flex justify-between">
                       <span className="text-slate-600">
@@ -223,14 +244,6 @@ export const PayslipModal: React.FC<PayslipModalProps> = ({
                       </span>
                     </div>
                   )}
-                {bonus > 0 && (
-                  <div className="flex justify-between">
-                    <span className="text-slate-600">الحوافز والمكافآت:</span>
-                    <span className="font-bold text-emerald-600">
-                      +{bonus.toLocaleString()} {currencySymbol}
-                    </span>
-                  </div>
-                )}
                 <div className="flex justify-between pt-2 border-t border-slate-200 font-black text-slate-900">
                   <span>إجمالي الاستحقاق:</span>
                   <span className="text-emerald-600">
@@ -263,12 +276,28 @@ export const PayslipModal: React.FC<PayslipModalProps> = ({
                   </span>
                 </div>
                 <div className="flex justify-between">
+                  <span className="text-slate-600">
+                    خصم الغياب ({absenceDays} {absenceDays === 1 ? "يوم" : "أيام"}):
+                  </span>
+                  <span className="font-bold text-red-600">
+                    -{absenceDeduction.toLocaleString()} {currencySymbol}
+                  </span>
+                </div>
+                <div className="flex justify-between">
                   <span className="text-slate-600">خصم التأخير والجزاءات:</span>
                   <span className="font-bold text-red-600">
                     -{payrollRecord.latePenaltyDeduction.toLocaleString()}{" "}
                     {currencySymbol}
                   </span>
                 </div>
+                {payrollRecord.deductions > 0 && (
+                  <div className="flex justify-between">
+                    <span className="text-slate-600">خصومات أخرى:</span>
+                    <span className="font-bold text-red-600">
+                      -{payrollRecord.deductions.toLocaleString()} {currencySymbol}
+                    </span>
+                  </div>
+                )}
                 <div className="flex justify-between pt-2 border-t border-slate-200 font-black text-slate-900">
                   <span>إجمالي الخصومات:</span>
                   <span className="text-red-600">

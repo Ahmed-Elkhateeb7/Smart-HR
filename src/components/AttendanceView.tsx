@@ -40,7 +40,8 @@ import {
   ExternalLink,
   ShieldCheck,
   AlertTriangle,
-  BarChart3
+  BarChart3,
+  Search
 } from 'lucide-react';
 import * as XLSX from 'xlsx';
 import {
@@ -178,8 +179,6 @@ interface AttendanceViewProps {
   shifts: Shift[];
   employees?: Employee[];
   companySettings?: CompanySettings;
-  searchTerm?: string;
-  setSearchTerm?: (term: string) => void;
   onUpdateAttendanceRecord: (record: AttendanceRecord) => void;
   onAddAttendanceRecord?: (record: AttendanceRecord) => void;
   onBatchUpdateAttendance?: (records: AttendanceRecord[]) => void;
@@ -206,8 +205,6 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
   shifts,
   employees,
   companySettings,
-  searchTerm = '',
-  setSearchTerm,
   onUpdateAttendanceRecord,
   onAddAttendanceRecord,
   onBatchUpdateAttendance,
@@ -240,7 +237,7 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
     'daily' | 'alerts' | 'monthly_summary' | 'shifts' | 'devices' | 'biometric_logs'
   >('daily');
   const [selectedDate, setSelectedDate] = useState<string>(() => getTodayDateString());
-  const [selectedEmployeeId, setSelectedEmployeeId] = useState<string>('');
+  const [employeeFilterQuery, setEmployeeFilterQuery] = useState<string>('');
   const [summaryMonth, setSummaryMonth] = useState<string>(() => {
     const today = getTodayDateString();
     return today.slice(0, 7);
@@ -2724,14 +2721,39 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       ? evaluatedAllAttendance
       : evaluatedAllAttendance.filter((a) => a.date === selectedDate);
 
-    if (selectedEmployeeId) {
-      const selEmp = (employees || []).find((e) => e.id === selectedEmployeeId);
-      list = list.filter((a) => {
-        if (a.employeeId === selectedEmployeeId) return true;
-        if (selEmp) {
-          const matched = matchEmployeeForRecord(a.employeeId, a.employeeName, [selEmp]);
-          return Boolean(matched);
+    if (employeeFilterQuery.trim()) {
+      const q = employeeFilterQuery.trim().toLowerCase();
+      const qNoZeros = q.replace(/^0+/, '');
+      const matchingEmpIds = new Set<string>();
+      const matchingEmpCodes = new Set<string>();
+      (employees || []).forEach((e) => {
+        const nameMatch = (e.name || '').toLowerCase().includes(q);
+        const codeRaw = (e.employeeCode || '').toLowerCase().trim();
+        const codeNoZeros = codeRaw.replace(/^0+/, '');
+        const codeMatch =
+          Boolean(codeRaw && codeRaw.includes(q)) ||
+          Boolean(qNoZeros && codeNoZeros && codeNoZeros === qNoZeros);
+        const idMatch = (e.id || '').toLowerCase().includes(q);
+        if (nameMatch || codeMatch || idMatch) {
+          matchingEmpIds.add(e.id);
+          if (codeRaw) matchingEmpCodes.add(codeRaw);
+          if (codeNoZeros) matchingEmpCodes.add(codeNoZeros);
         }
+      });
+
+      list = list.filter((a) => {
+        const recName = (a.employeeName || '').toLowerCase();
+        const recCode = (a.employeeCode || '').toLowerCase().trim();
+        const recCodeNoZeros = recCode.replace(/^0+/, '');
+        const recId = (a.employeeId || '').toLowerCase();
+        const recIdStripped = recId.replace(/^(emp-dat-|emp-xls-|emp-bio-|emp-)/i, '').replace(/^0+/, '');
+
+        if (recName.includes(q)) return true;
+        if (recCode && (recCode.includes(q) || (qNoZeros && recCodeNoZeros === qNoZeros))) return true;
+        if (recId.includes(q) || (qNoZeros && recIdStripped === qNoZeros)) return true;
+        if (matchingEmpIds.has(a.employeeId)) return true;
+        if (recCode && matchingEmpCodes.has(recCode)) return true;
+        if (recCodeNoZeros && matchingEmpCodes.has(recCodeNoZeros)) return true;
         return false;
       });
     }
@@ -2748,25 +2770,12 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
       );
     }
 
-    if (searchTerm && searchTerm.trim()) {
-      const q = searchTerm.trim().toLowerCase();
-      return list.filter(
-        (a) =>
-          a.employeeName.toLowerCase().includes(q) ||
-          (a.employeeCode && a.employeeCode.toLowerCase().includes(q)) ||
-          a.department.toLowerCase().includes(q) ||
-          (a.shiftName && a.shiftName.toLowerCase().includes(q)) ||
-          (a.dayNameAr && a.dayNameAr.toLowerCase().includes(q)) ||
-          a.date.includes(q)
-      );
-    }
     return list;
   }, [
     evaluatedAllAttendance,
     selectedDate,
-    selectedEmployeeId,
+    employeeFilterQuery,
     filterOnlyMissingCheckouts,
-    searchTerm,
     employees,
   ]);
 
@@ -3189,21 +3198,47 @@ export const AttendanceView: React.FC<AttendanceViewProps> = ({
                 />
               </div>
 
-              <div className="flex items-center gap-3">
-                <Users className="w-4 h-4 text-indigo-600" />
-                <span className="text-xs font-bold text-slate-700 dark:text-slate-200">تصفية بالموظف:</span>
-                <select
-                  value={selectedEmployeeId}
-                  onChange={(e) => setSelectedEmployeeId(e.target.value)}
-                  className="py-1.5 px-3 text-xs rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-bold focus:outline-none max-w-[200px]"
-                >
-                  <option value="">جميع الموظفين</option>
-                  {employees?.map((emp) => (
-                    <option key={emp.id} value={emp.id}>
-                      {formatEmployeeDisplayName(emp.name, emp.employeeCode || emp.id, employees)}
-                    </option>
-                  ))}
-                </select>
+              <div className="flex items-center gap-2">
+                <Users className="w-4 h-4 text-indigo-600 shrink-0" />
+                <span className="text-xs font-bold text-slate-700 dark:text-slate-200 whitespace-nowrap">
+                  البحث بالموظف:
+                </span>
+                <div className="relative">
+                  <Search className="w-3.5 h-3.5 text-slate-400 absolute right-2.5 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  <input
+                    type="text"
+                    list="attendance-employee-filter-list"
+                    value={employeeFilterQuery}
+                    onChange={(e) => setEmployeeFilterQuery(e.target.value)}
+                    placeholder="اكتب اسم الموظف أو الكود..."
+                    aria-label="بحث عن موظف بالاسم أو الكود الوظيفي"
+                    className="py-1.5 pr-8 pl-7 text-xs rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-bold text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/40 focus:border-indigo-500 w-52 sm:w-60 transition-all"
+                  />
+                  {employeeFilterQuery && (
+                    <button
+                      type="button"
+                      onClick={() => setEmployeeFilterQuery('')}
+                      title="مسح فلتر الموظف"
+                      className="p-0.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 absolute left-2 top-1/2 -translate-y-1/2 cursor-pointer"
+                    >
+                      <X className="w-3.5 h-3.5" />
+                    </button>
+                  )}
+                  <datalist id="attendance-employee-filter-list">
+                    {(employees || []).map((emp) => (
+                      <option key={`name-${emp.id}`} value={emp.name}>
+                        {emp.employeeCode ? `${emp.employeeCode} - ${emp.name}` : emp.name}
+                      </option>
+                    ))}
+                    {(employees || []).map((emp) =>
+                      emp.employeeCode ? (
+                        <option key={`code-${emp.id}`} value={emp.employeeCode}>
+                          {emp.name}
+                        </option>
+                      ) : null
+                    )}
+                  </datalist>
+                </div>
               </div>
             </div>
 

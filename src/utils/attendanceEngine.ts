@@ -26,6 +26,7 @@ export interface ResolvedAttendanceSettings {
   fridayOvertimeMode: 'all_hours_friday_ot' | 'split_8h_plus_4h' | 'day_plus_ot';
   fridayBaseHours: number;
   fridayOvertimeRate: number;
+  fridayFlatRate: number;
   fridayNightSplitAtMidnight: boolean;
   shift3FridayRule: 'review' | 'allow_friday_1' | 'allow_friday_2' | 'disallow';
   defaultAnchorWeekDate: string;
@@ -132,6 +133,10 @@ export function resolveAttendanceSettings(
     fridayOvertimeRate: Math.max(
       0.5,
       Number(s.fridayOvertimeRate ?? initialCompanySettings.fridayOvertimeRate ?? 2.0)
+    ),
+    fridayFlatRate: Math.max(
+      0,
+      Number(s.fridayFlatRate ?? initialCompanySettings.fridayFlatRate ?? 0)
     ),
     fridayNightSplitAtMidnight:
       s.fridayNightSplitAtMidnight ?? initialCompanySettings.fridayNightSplitAtMidnight ?? false,

@@ -81,6 +81,8 @@ import {
 import {
   aggregateMonthlyAttendanceOvertime,
   applyOvertimeToPayrollRecord,
+  calculateAbsenceDeduction,
+  calculatePayrollNetSalary,
   getAvailableAttendanceMonths
 } from './utils/overtime';
 
@@ -129,7 +131,7 @@ export default function App() {
     return () => window.removeEventListener('storage', handleStorageChange);
   }, []);
   const [darkMode, setDarkMode] = useState(false);
-  const [searchTerm, setSearchTerm] = useState('');
+  const [headerSearchTerm, setHeaderSearchTerm] = useState('');
 
   // Persistent Core State initialization
   const [initialLoaded] = useState(() => loadAllState());
@@ -277,8 +279,10 @@ export default function App() {
 
       if (existingIdx >= 0) {
         const copy = [...prev];
-        copy[existingIdx] = {
-          ...copy[existingIdx],
+        const existingRec = copy[existingIdx];
+        const nextAbsenceDeduction = calculateAbsenceDeduction(newEmp.baseSalary, existingRec.absenceDays || 0);
+        const updatedRec: PayrollRecord = {
+          ...existingRec,
           employeeName: newEmp.name,
           employeeCode: newEmp.employeeCode,
           position: newEmp.position,
@@ -287,13 +291,10 @@ export default function App() {
           allowances: totalAllowances,
           bonus: incentiveAmt,
           socialInsurance: empShare,
-          netSalary:
-            newEmp.baseSalary +
-            incentiveAmt +
-            totalAllowances -
-            empShare -
-            taxAmt,
+          absenceDeduction: nextAbsenceDeduction,
         };
+        updatedRec.netSalary = calculatePayrollNetSalary(updatedRec) - taxAmt;
+        copy[existingIdx] = updatedRec;
         return copy;
       }
 
@@ -316,11 +317,15 @@ export default function App() {
         overtimeRateDay: 1.5,
         overtimeRateNight: 2.0,
         fridayOvertimeHours: 0,
-        fridayOvertimeRate: 2.0,
+        fridayOvertimeRate: companySettings.fridayOvertimeRate ?? 2.0,
         fridayOvertimePay: 0,
+        fridayDaysWorked: 0,
+        fridayOvertime: 0,
         bonus: incentiveAmt,
         deductions: 0,
         latePenaltyDeduction: 0,
+        absenceDays: 0,
+        absenceDeduction: 0,
         loanInstallment: 0,
         socialInsurance: empShare,
         netSalary:
@@ -384,7 +389,7 @@ export default function App() {
         const taxAmt = updatedEmp.taxAmount || 0;
         const incentiveAmt = updatedEmp.incentive !== undefined ? updatedEmp.incentive : (p.bonus || 0);
 
-        return {
+        const updatedRec: PayrollRecord = {
           ...p,
           employeeName: updatedEmp.name,
           employeeCode: updatedEmp.employeeCode,
@@ -394,17 +399,10 @@ export default function App() {
           allowances: totalAllowances,
           bonus: incentiveAmt,
           socialInsurance: empShare,
-          netSalary:
-            updatedEmp.baseSalary +
-            incentiveAmt +
-            totalAllowances -
-            empShare -
-            taxAmt -
-            (p.loanInstallment || 0) -
-            (p.deductions || 0) -
-            (p.latePenaltyDeduction || 0) +
-            (p.overtimePay || 0),
+          absenceDeduction: calculateAbsenceDeduction(updatedEmp.baseSalary, p.absenceDays || 0),
         };
+        updatedRec.netSalary = calculatePayrollNetSalary(updatedRec) - taxAmt;
+        return updatedRec;
       })
     );
   };
@@ -436,21 +434,12 @@ export default function App() {
     );
 
     setPayrollRecords((prev) =>
-      prev.map((p) =>
-        p.employeeId === updatedLoan.employeeId
-          ? {
-              ...p,
-              loanInstallment: updatedLoan.monthlyInstallment,
-              netSalary:
-                p.baseSalary +
-                p.allowances -
-                p.deductions -
-                p.latePenaltyDeduction -
-                updatedLoan.monthlyInstallment -
-                p.socialInsurance,
-            }
-          : p
-      )
+      prev.map((p) => {
+        if (p.employeeId !== updatedLoan.employeeId) return p;
+        const updatedRec = { ...p, loanInstallment: updatedLoan.monthlyInstallment };
+        updatedRec.netSalary = calculatePayrollNetSalary(updatedRec);
+        return updatedRec;
+      })
     );
   };
 
@@ -462,20 +451,12 @@ export default function App() {
 
       if (loanToDelete) {
         setPayrollRecords((prev) =>
-          prev.map((p) =>
-            p.employeeId === loanToDelete.employeeId
-              ? {
-                  ...p,
-                  loanInstallment: 0,
-                  netSalary:
-                    p.baseSalary +
-                    p.allowances -
-                    p.deductions -
-                    p.latePenaltyDeduction -
-                    p.socialInsurance,
-                }
-              : p
-          )
+          prev.map((p) => {
+            if (p.employeeId !== loanToDelete.employeeId) return p;
+            const updatedRec = { ...p, loanInstallment: 0 };
+            updatedRec.netSalary = calculatePayrollNetSalary(updatedRec);
+            return updatedRec;
+          })
         );
       }
     }
@@ -535,7 +516,12 @@ export default function App() {
         const dayH = summary ? summary.dayHours : 0;
         const nightH = summary ? summary.nightHours : 0;
         const friH = summary ? summary.fridayHours : 0;
-        const updated = applyOvertimeToPayrollRecord(p, dayH, nightH, friH, activeSettings);
+        const friDays = summary ? summary.fridayDaysCount : 0;
+        const absDays = summary ? summary.absenceDays : 0;
+        const updated = applyOvertimeToPayrollRecord(p, dayH, nightH, friH, activeSettings, {
+          fridayDaysWorked: friDays,
+          absenceDays: absDays,
+        });
         return forceResetManual ? { ...updated, manualOvertimeOverride: false } : updated;
       })
     );
@@ -718,9 +704,13 @@ export default function App() {
         fridayOvertimeHours: 0,
         fridayOvertimeRate: companySettings.fridayOvertimeRate ?? 2.0,
         fridayOvertimePay: 0,
+        fridayDaysWorked: 0,
+        fridayOvertime: 0,
         bonus: incentiveAmt,
         deductions: 0,
         latePenaltyDeduction: 0,
+        absenceDays: 0,
+        absenceDeduction: 0,
         loanInstallment: loanInstallment,
         socialInsurance: empShare,
         netSalary:
@@ -733,15 +723,21 @@ export default function App() {
         status: 'draft',
       };
 
-      return summary
-        ? applyOvertimeToPayrollRecord(
-            baseRec,
-            summary.dayHours,
-            summary.nightHours,
-            summary.fridayHours,
-            companySettings
-          )
-        : baseRec;
+      const computed = applyOvertimeToPayrollRecord(
+        baseRec,
+        summary?.dayHours ?? 0,
+        summary?.nightHours ?? 0,
+        summary?.fridayHours ?? 0,
+        companySettings,
+        {
+          fridayDaysWorked: summary?.fridayDaysCount ?? 0,
+          absenceDays: summary?.absenceDays ?? 0,
+        }
+      );
+      if (taxAmt > 0) {
+        computed.netSalary = Math.round(computed.netSalary - taxAmt);
+      }
+      return computed;
     });
 
     if (newRecords.length > 0) {
@@ -755,21 +751,12 @@ export default function App() {
 
     // Update payroll record with new monthly installment
     setPayrollRecords((prev) =>
-      prev.map((p) =>
-        p.employeeId === loan.employeeId
-          ? {
-              ...p,
-              loanInstallment: loan.monthlyInstallment,
-              netSalary:
-                p.baseSalary +
-                p.allowances -
-                p.deductions -
-                p.latePenaltyDeduction -
-                loan.monthlyInstallment -
-                p.socialInsurance,
-            }
-          : p
-      )
+      prev.map((p) => {
+        if (p.employeeId !== loan.employeeId) return p;
+        const updatedRec = { ...p, loanInstallment: loan.monthlyInstallment };
+        updatedRec.netSalary = calculatePayrollNetSalary(updatedRec);
+        return updatedRec;
+      })
     );
   };
 
@@ -1010,8 +997,8 @@ export default function App() {
           setActiveTab={setActiveTab}
           alerts={alerts}
           onResolveAlert={handleResolveAlert}
-          searchTerm={searchTerm}
-          setSearchTerm={setSearchTerm}
+          searchTerm={headerSearchTerm}
+          setSearchTerm={setHeaderSearchTerm}
           todayAttendanceCount={attendanceRecords.filter((a) => a.status === 'present' || a.status === 'late').length}
           totalEmployeesCount={employees.length}
           employees={employees}
@@ -1065,8 +1052,6 @@ export default function App() {
               departments={departments}
               assets={assets}
               loans={loans}
-              searchTerm={searchTerm}
-              setSearchTerm={setSearchTerm}
               onAddEmployee={handleAddEmployee}
               onUpdateEmployee={handleUpdateEmployee}
               onDeleteEmployee={handleDeleteEmployee}
@@ -1081,8 +1066,6 @@ export default function App() {
               payroll={payrollRecords}
               currencySymbol={currencySymbol}
               departments={departments}
-              searchTerm={searchTerm}
-              setSearchTerm={setSearchTerm}
               onUpdateAttendanceRecord={handleUpdateAttendanceRecord}
               onAddAttendanceRecord={handleAddAttendanceRecord}
             />
@@ -1094,8 +1077,6 @@ export default function App() {
               shifts={shifts}
               employees={employees}
               companySettings={companySettings}
-              searchTerm={searchTerm}
-              setSearchTerm={setSearchTerm}
               onUpdateAttendanceRecord={handleUpdateAttendanceRecord}
               onAddAttendanceRecord={handleAddAttendanceRecord}
               onBatchUpdateAttendance={handleBatchUpdateAttendance}
@@ -1149,8 +1130,7 @@ export default function App() {
               attendanceRecords={attendanceRecords}
               shifts={shifts}
               companySettings={companySettings}
-              searchTerm={searchTerm}
-              setSearchTerm={setSearchTerm}
+              onUpdateCompanySettings={setCompanySettings}
               onApprovePayroll={handleApprovePayroll}
               onUpdatePayrollRecord={handleUpdatePayrollRecord}
               onGeneratePayroll={handleGeneratePayroll}
@@ -1190,8 +1170,7 @@ export default function App() {
               currencySymbol={currencySymbol}
               kpiSettings={kpiSettings}
               onUpdateKpiSettings={setKpiSettings}
-              onNavigateTab={(tab, filter) => {
-                if (filter) setSearchTerm(filter);
+              onNavigateTab={(tab) => {
                 setActiveTab(tab);
               }}
             />
@@ -1203,8 +1182,6 @@ export default function App() {
               nominations={trainingNominations}
               employees={employees}
               departments={departments}
-              searchTerm={searchTerm}
-              setSearchTerm={setSearchTerm}
               onAddCourse={handleAddTrainingCourse}
               onUpdateCourse={handleUpdateTrainingCourse}
               onDeleteCourse={handleDeleteTrainingCourse}

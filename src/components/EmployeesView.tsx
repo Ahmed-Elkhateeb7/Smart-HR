@@ -35,8 +35,6 @@ interface EmployeesViewProps {
   departments: Department[];
   assets: Asset[];
   loans: Loan[];
-  searchTerm: string;
-  setSearchTerm: (term: string) => void;
   onAddEmployee: (emp: Employee, initialAssetCode?: string) => void;
   onUpdateEmployee: (emp: Employee) => void;
   onDeleteEmployee: (employeeId: string) => void;
@@ -48,13 +46,12 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
   departments,
   assets,
   loans,
-  searchTerm,
-  setSearchTerm,
   onAddEmployee,
   onUpdateEmployee,
   onDeleteEmployee,
   currencySymbol,
 }) => {
+  const [searchTerm, setSearchTerm] = useState<string>('');
   const [selectedDept, setSelectedDept] = useState<string>('all');
   const [selectedStatus, setSelectedStatus] = useState<string>('all');
   const [viewMode, setViewMode] = useState<'grid' | 'table'>('table');
@@ -654,14 +651,16 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
   const uniqueEmployees = Array.from(uniqueEmployeesMap.values());
 
   const filteredEmployees = uniqueEmployees.filter((emp) => {
+    const q = searchTerm.trim().toLowerCase();
     const matchesSearch =
-      emp.name.includes(searchTerm) ||
-      emp.employeeCode.includes(searchTerm) ||
-      emp.position.includes(searchTerm) ||
-      (emp.nationalId && emp.nationalId.includes(searchTerm)) ||
-      (emp.phone && emp.phone.includes(searchTerm)) ||
-      (emp.insuranceNumber && emp.insuranceNumber.includes(searchTerm)) ||
-      emp.iqamaOrIdNumber.includes(searchTerm);
+      !q ||
+      emp.name.toLowerCase().includes(q) ||
+      emp.employeeCode.toLowerCase().includes(q) ||
+      emp.position.toLowerCase().includes(q) ||
+      (emp.nationalId && emp.nationalId.toLowerCase().includes(q)) ||
+      (emp.phone && emp.phone.toLowerCase().includes(q)) ||
+      (emp.insuranceNumber && emp.insuranceNumber.toLowerCase().includes(q)) ||
+      emp.iqamaOrIdNumber.toLowerCase().includes(q);
 
     const matchesDept = selectedDept === 'all' || emp.department === selectedDept;
     const matchesStatus = selectedStatus === 'all' || emp.status === selectedStatus;
@@ -813,8 +812,18 @@ export const EmployeesView: React.FC<EmployeesViewProps> = ({
               value={searchTerm}
               onChange={(e) => setSearchTerm(e.target.value)}
               placeholder="ابحث بالاسم أو الرقم الوظيفي..."
-              className="w-full pl-3 pr-9 py-2 text-xs rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
+              className="w-full pl-8 pr-9 py-2 text-xs rounded-xl bg-slate-100 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-500"
             />
+            {searchTerm && (
+              <button
+                type="button"
+                onClick={() => setSearchTerm('')}
+                title="مسح البحث"
+                className="p-0.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 absolute left-2 top-1/2 -translate-y-1/2 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
           {/* Department Filter */}

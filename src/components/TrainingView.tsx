@@ -53,8 +53,6 @@ interface TrainingViewProps {
   nominations: TrainingNomination[];
   employees: Employee[];
   departments: Department[];
-  searchTerm: string;
-  setSearchTerm: (term: string) => void;
   onAddCourse: (course: TrainingCourse) => void;
   onUpdateCourse: (course: TrainingCourse) => void;
   onDeleteCourse: (id: string) => void;
@@ -70,8 +68,6 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
   nominations,
   employees,
   departments,
-  searchTerm,
-  setSearchTerm,
   onAddCourse,
   onUpdateCourse,
   onDeleteCourse,
@@ -83,6 +79,7 @@ export const TrainingView: React.FC<TrainingViewProps> = ({
 }) => {
   // Navigation tabs within Training view
   const [activeSubTab, setActiveSubTab] = useState<'courses' | 'nominations' | 'attendance_eval' | 'certificates'>('courses');
+  const [searchTerm, setSearchTerm] = useState<string>('');
 
   // Filter states
   const [statusFilter, setStatusFilter] = useState<string>('all');

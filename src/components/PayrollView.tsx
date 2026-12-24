@@ -39,6 +39,9 @@ import { PayrollRecord, Employee, Department, AttendanceRecord, Shift, CompanySe
 import { PayslipModal } from "./PayslipModal";
 import {
   aggregateMonthlyAttendanceOvertime,
+  calculateAbsenceDeduction,
+  calculateFlatFridayOvertime,
+  calculatePayrollNetSalary,
   getAvailableAttendanceMonths,
   AttendanceOvertimeSummary,
 } from "../utils/overtime";
@@ -50,8 +53,7 @@ interface PayrollViewProps {
   attendanceRecords?: AttendanceRecord[];
   shifts?: Shift[];
   companySettings?: CompanySettings;
-  searchTerm?: string;
-  setSearchTerm?: (term: string) => void;
+  onUpdateCompanySettings?: (settings: CompanySettings) => void;
   onApprovePayroll: (month: string) => void;
   onUpdatePayrollRecord?: (updatedRec: PayrollRecord) => void;
   onGeneratePayroll?: (month: string) => void;
@@ -66,14 +68,14 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
   attendanceRecords = [],
   shifts = [],
   companySettings,
-  searchTerm,
-  setSearchTerm,
+  onUpdateCompanySettings,
   onApprovePayroll,
   onUpdatePayrollRecord,
   onGeneratePayroll,
   onSyncMonthOvertime,
   currencySymbol,
 }) => {
+  const fridayFlatRate = Math.max(0, Number(companySettings?.fridayFlatRate ?? 0));
   const [selectedMonth, setSelectedMonth] = useState<string>(() => {
     const attMonths = getAvailableAttendanceMonths(attendanceRecords);
     if (attMonths.length > 0) return attMonths[0];
@@ -84,13 +86,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
     const now = new Date();
     return `${now.getFullYear()}-${String(now.getMonth() + 1).padStart(2, "0")}`;
   });
-  const [searchQuery, setSearchQuery] = useState<string>(searchTerm || "");
-
-  useEffect(() => {
-    if (searchTerm !== undefined && searchTerm !== searchQuery) {
-      setSearchQuery(searchTerm);
-    }
-  }, [searchTerm]);
+  const [searchQuery, setSearchQuery] = useState<string>("");
   const [selectedDepartment, setSelectedDepartment] = useState<string>("all");
   const [isSpreadsheetMode, setIsSpreadsheetMode] = useState<boolean>(false);
   const [activeTableTab, setActiveTableTab] = useState<'main' | 'overtime'>('main');
@@ -251,7 +247,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
       Number(merged.otherAllowances) >= 0 ? Number(merged.otherAllowances) : 0;
     const bonus = Number(merged.bonus) >= 0 ? Number(merged.bonus) : 0;
 
-    // Ensure day/night overtime values are initialized
+    // Regular overtime values (day & night ONLY — Friday overtime is strictly flat-rate per day)
     const otHoursDay =
       merged.overtimeHoursDay !== undefined
         ? Number(merged.overtimeHoursDay)
@@ -277,21 +273,38 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
         ? Number(merged.fridayOvertimeRate)
         : 2.0;
 
-    // Calculate Overtime
-    const hourlyRate = baseSalary / 240; // 240 standard hours per month
+    // Calculate regular overtime (day & night only, no hourly Friday multiplication)
+    const hourlyRate = baseSalary / 240;
     const otPayDay = otHoursDay * hourlyRate * otRateDay;
     const otPayNight = otHoursNight * hourlyRate * otRateNight;
-    const otPayFriday = otHoursFriday * hourlyRate * otRateFriday;
-    const hoursCalculatedOt = Math.round(otPayDay + otPayNight + otPayFriday);
+    const hoursCalculatedOt = Math.round(otPayDay + otPayNight);
 
     let overtimePay = 0;
     if (fields.overtimePay !== undefined) {
       overtimePay = Number(fields.overtimePay) >= 0 ? Number(fields.overtimePay) : 0;
-    } else if (otHoursDay > 0 || otHoursNight > 0 || otHoursFriday > 0) {
+    } else if (otHoursDay > 0 || otHoursNight > 0) {
       overtimePay = hoursCalculatedOt;
     } else if (merged.overtimePay !== undefined) {
       overtimePay = Number(merged.overtimePay) >= 0 ? Number(merged.overtimePay) : 0;
     }
+
+    // Flat-rate Friday overtime (separate field — never merged into bonus/allowances/regular OT)
+    const fridayDaysWorked = Math.max(0, Number(merged.fridayDaysWorked) || 0);
+    const fridayOvertime =
+      fields.fridayOvertime !== undefined
+        ? Math.max(0, Number(fields.fridayOvertime) || 0)
+        : fields.fridayDaysWorked !== undefined
+          ? calculateFlatFridayOvertime(fridayDaysWorked, fridayFlatRate)
+          : Math.max(0, Number(merged.fridayOvertime) || 0);
+
+    // Absence days deduction: (baseSalary / 30) * absenceDays
+    const absenceDays = Math.max(0, Number(merged.absenceDays) || 0);
+    const absenceDeduction =
+      fields.absenceDeduction !== undefined
+        ? Math.max(0, Number(fields.absenceDeduction) || 0)
+        : fields.absenceDays !== undefined || fields.baseSalary !== undefined
+          ? calculateAbsenceDeduction(baseSalary, absenceDays)
+          : Math.max(0, Number(merged.absenceDeduction) || 0);
 
     const deductions =
       Number(merged.deductions) >= 0 ? Number(merged.deductions) : 0;
@@ -304,15 +317,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
     const socialInsurance =
       Number(merged.socialInsurance) >= 0 ? Number(merged.socialInsurance) : 0;
 
-    const netSalary = Math.round(
-      baseSalary +
-        allowances +
-        otherAllowances +
-        bonus -
-        (deductions + latePenaltyDeduction + loanInstallment + socialInsurance),
-    );
-
-    return {
+    const nextRec: PayrollRecord = {
       ...merged,
       baseSalary,
       allowances,
@@ -324,15 +329,20 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
       overtimeRateNight: otRateNight,
       fridayOvertimeHours: otHoursFriday,
       fridayOvertimeRate: otRateFriday,
-      fridayOvertimePay: Math.round(otPayFriday),
-      overtimeHours: otHoursDay + otHoursNight + otHoursFriday,
+      fridayDaysWorked,
+      fridayOvertime,
+      fridayOvertimePay: fridayOvertime,
+      overtimeHours: Math.round((otHoursDay + otHoursNight) * 100) / 100,
       overtimePay,
+      absenceDays,
+      absenceDeduction,
       deductions,
       latePenaltyDeduction,
       loanInstallment,
       socialInsurance,
-      netSalary,
     };
+    nextRec.netSalary = calculatePayrollNetSalary(nextRec);
+    return nextRec;
   };
 
   const triggerNotify = (msg: string) => {
@@ -347,6 +357,8 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
     "overtimeRateDay",
     "overtimeRateNight",
     "fridayOvertimeRate",
+    "fridayDaysWorked",
+    "fridayOvertime",
     "overtimePay",
   ]);
 
@@ -505,16 +517,16 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
             ? Number(rec.fridayOvertimeHours || 0)
             : 0;
 
-      const fridayDaysCount = summary
-        ? summary.fridayDaysCount
-        : fridayHours > 0
-          ? 1
-          : 0;
+      const fridayDaysCount = isManual
+        ? Math.max(0, Number(rec.fridayDaysWorked) || 0)
+        : summary
+          ? summary.fridayDaysCount
+          : Math.max(0, Number(rec.fridayDaysWorked) || 0);
       const fridayDates = summary?.fridayDates || [];
       const incompleteFridayCount = summary?.incompleteFridayCount || 0;
       const extraHoursDates = summary?.extraHoursDates || [];
 
-      const hasFridayWork = fridayHours > 0 || fridayDaysCount > 0;
+      const hasFridayWork = fridayDaysCount > 0;
       const hasExtraHoursWork = dayHours > 0 || nightHours > 0;
 
       // Only include employees who actually worked Fridays OR worked extra Day/Night hours
@@ -530,9 +542,12 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
 
       const dayPay = Math.round(dayHours * hourlyRate * dayRate);
       const nightPay = Math.round(nightHours * hourlyRate * nightRate);
-      const fridayPay = Math.round(fridayHours * hourlyRate * fridayRate);
+      // Strictly flat-rate per Friday worked (no hourly multiplication)
+      const fridayPay = isManual && rec.fridayOvertime !== undefined
+        ? Math.max(0, Number(rec.fridayOvertime) || 0)
+        : calculateFlatFridayOvertime(fridayDaysCount, fridayFlatRate);
       const extraHoursPay = dayPay + nightPay;
-      const totalOvertimePay = dayPay + nightPay + fridayPay;
+      const totalOvertimePay = extraHoursPay + fridayPay;
 
       const syncedPayrollRec: PayrollRecord = {
         ...rec,
@@ -543,9 +558,11 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
         overtimeRateDay: dayRate,
         overtimeRateNight: nightRate,
         fridayOvertimeRate: fridayRate,
+        fridayDaysWorked: fridayDaysCount,
+        fridayOvertime: fridayPay,
         fridayOvertimePay: fridayPay,
-        overtimeHours: Math.round((dayHours + nightHours + fridayHours) * 100) / 100,
-        overtimePay: totalOvertimePay,
+        overtimeHours: Math.round((dayHours + nightHours) * 100) / 100,
+        overtimePay: extraHoursPay,
       };
 
       const displayName = getEmpDisplayName(
@@ -595,7 +612,10 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
     // 2. Include employees from attendanceOvertimeMap even if payroll isn't generated yet for selectedMonth
     attendanceOvertimeMap.forEach((summary, sKey) => {
       if (usedSummaryKeys.has(sKey)) return;
+      if (summary.fridayDaysCount <= 0 && summary.dayHours <= 0 && summary.nightHours <= 0) return;
       const emp = summary.matchedEmployee;
+      const fridayFlatPay = calculateFlatFridayOvertime(summary.fridayDaysCount, fridayFlatRate);
+      const absenceDed = calculateAbsenceDeduction(summary.baseSalary, summary.absenceDays);
       const draftPayrollRec: PayrollRecord = {
         id: `pay-${summary.employeeId}-${selectedMonth}`,
         employeeId: summary.employeeId,
@@ -606,7 +626,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
         month: selectedMonth,
         baseSalary: summary.baseSalary,
         allowances: summary.allowances,
-        overtimeHours: summary.dayHours + summary.nightHours + summary.fridayHours,
+        overtimeHours: Math.round((summary.dayHours + summary.nightHours) * 100) / 100,
         overtimeRate: 1.5,
         overtimePay: 0,
         overtimeHoursDay: summary.dayHours,
@@ -615,15 +635,20 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
         overtimeRateNight: 2.0,
         fridayOvertimeHours: summary.fridayHours,
         fridayOvertimeRate: 2.0,
-        fridayOvertimePay: 0,
+        fridayOvertimePay: fridayFlatPay,
+        fridayDaysWorked: summary.fridayDaysCount,
+        fridayOvertime: fridayFlatPay,
         bonus: emp?.incentive || 0,
         deductions: 0,
         latePenaltyDeduction: 0,
+        absenceDays: summary.absenceDays,
+        absenceDeduction: absenceDed,
         loanInstallment: 0,
         socialInsurance: summary.socialInsurance,
-        netSalary: Math.round(summary.baseSalary + (emp?.incentive || 0) + summary.allowances - summary.socialInsurance),
+        netSalary: 0,
         status: "draft",
       };
+      draftPayrollRec.netSalary = calculatePayrollNetSalary(draftPayrollRec);
       const item = buildItem(draftPayrollRec, summary);
       if (item && !itemsMap.has(item.key)) {
         itemsMap.set(item.key, item);
@@ -637,6 +662,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
     attendanceHasMonthRecords,
     employees,
     selectedMonth,
+    fridayFlatRate,
   ]);
 
   const searchFilteredOvertimeItems = useMemo(() => {
@@ -688,7 +714,19 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
     0,
   );
   const totalOvertime = filteredRecords.reduce(
-    (sum, p) => sum + p.overtimePay,
+    (sum, p) => sum + (p.overtimePay || 0),
+    0,
+  );
+  const totalFridayOvertime = filteredRecords.reduce(
+    (sum, p) => sum + (p.fridayOvertime || 0),
+    0,
+  );
+  const totalFridayDays = filteredRecords.reduce(
+    (sum, p) => sum + (p.fridayDaysWorked || 0),
+    0,
+  );
+  const totalAbsenceDeduction = filteredRecords.reduce(
+    (sum, p) => sum + (p.absenceDeduction || 0),
     0,
   );
   const totalBonuses = filteredRecords.reduce(
@@ -698,10 +736,11 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
   const totalDeductions = filteredRecords.reduce(
     (sum, p) =>
       sum +
-      p.deductions +
-      p.latePenaltyDeduction +
-      p.loanInstallment +
-      p.socialInsurance,
+      (p.deductions || 0) +
+      (p.latePenaltyDeduction || 0) +
+      (p.absenceDeduction || 0) +
+      (p.loanInstallment || 0) +
+      (p.socialInsurance || 0),
     0,
   );
   const totalNetSalary = filteredRecords.reduce(
@@ -729,17 +768,25 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
       "القسم",
       "الراتب الأساسي",
       "إجمالي البدلات",
-      "إجمالي الإضافي",
+      "بدلات أخرى",
+      "إجمالي الإضافي (نهار/ليل)",
+      "أيام الجمعة",
+      "إضافي الجمعة",
       "الحوافز والمكافآت",
+      "أيام الغياب",
+      "خصم الغياب",
       "التأمينات الاجتماعية",
       "قسط السلفة",
-      "الاستقطاعات والغياب",
+      "الاستقطاعات والتأخير (شامل الغياب)",
       "صافي المرتب المالي",
       "الحالة",
     ];
 
     const rows = filteredRecords.map((rec) => {
-      const totalDeductionsVal = rec.deductions + rec.latePenaltyDeduction;
+      const absenceDaysVal = rec.absenceDays || 0;
+      const absenceDeductionVal = rec.absenceDeduction || 0;
+      const totalDeductionsVal =
+        (rec.deductions || 0) + (rec.latePenaltyDeduction || 0) + absenceDeductionVal;
       return [
         rec.employeeCode,
         rec.employeeName,
@@ -747,8 +794,13 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
         rec.department,
         rec.baseSalary,
         rec.allowances,
-        rec.overtimePay,
+        rec.otherAllowances || 0,
+        rec.overtimePay || 0,
+        rec.fridayDaysWorked || 0,
+        rec.fridayOvertime || 0,
         rec.bonus || 0,
+        absenceDaysVal,
+        absenceDeductionVal,
         rec.socialInsurance,
         rec.loanInstallment,
         totalDeductionsVal,
@@ -795,6 +847,8 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
         `${totalAllowances + totalBonuses} ${currencySymbol}`,
       ],
       ["إجمالي ساعات وأجور الإضافي", `${totalOvertime} ${currencySymbol}`],
+      ["إجمالي إضافي الجمعة", `${totalFridayOvertime} ${currencySymbol}`],
+      ["إجمالي خصم الغياب", `${totalAbsenceDeduction} ${currencySymbol}`],
       [
         "إجمالي الاستقطاعات والتأمينات والخصومات",
         `${totalDeductions} ${currencySymbol}`,
@@ -816,18 +870,24 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
       "البدلات",
       "إضافي نهار (س)",
       "إضافي ليل (س)",
-      "إضافي الجمعة (س)",
-      "إجمالي أجر الإضافي",
+      "إجمالي أجر الإضافي (نهار/ليل)",
+      "أيام الجمعة",
+      "إضافي الجمعة",
       "المكافآت والحوافز",
+      "أيام الغياب",
+      "خصم الغياب",
       "التأمينات الاجتماعية",
       "أقساط السلف",
-      "الخصومات والغياب",
+      "الخصومات والتأخير (شامل الغياب)",
       "صافي المرتب المالي",
       "الحالة",
     ];
 
     const rows = filteredRecords.map((rec) => {
-      const totalDeductionsVal = rec.deductions + rec.latePenaltyDeduction;
+      const absenceDaysVal = rec.absenceDays || 0;
+      const absenceDeductionVal = rec.absenceDeduction || 0;
+      const totalDeductionsVal =
+        (rec.deductions || 0) + (rec.latePenaltyDeduction || 0) + absenceDeductionVal;
       return [
         rec.employeeCode,
         rec.employeeName,
@@ -837,9 +897,12 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
         rec.allowances,
         rec.overtimeHoursDay || 0,
         rec.overtimeHoursNight || 0,
-        rec.fridayOvertimeHours || 0,
-        rec.overtimePay,
+        rec.overtimePay || 0,
+        rec.fridayDaysWorked || 0,
+        rec.fridayOvertime || 0,
         rec.bonus || 0,
+        absenceDaysVal,
+        absenceDeductionVal,
         rec.socialInsurance,
         rec.loanInstallment,
         totalDeductionsVal,
@@ -925,8 +988,8 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
               displayedOvertimeItems.reduce((sum, r) => sum + r.fridayDaysCount, 0),
             ],
             [
-              "إجمالي ساعات إضافي الجمعة",
-              displayedOvertimeItems.reduce((sum, r) => sum + r.fridayHours, 0),
+              `تسعيرة إضافي الجمعة الثابتة (${currencySymbol} / يوم)`,
+              fridayFlatRate,
             ],
           ]
         : []),
@@ -945,8 +1008,8 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
             "الراتب الأساسي",
             "عدد أيام الجمعة",
             "تواريخ الجمعة",
-            "ساعات إضافي الجمعة",
-            `مستحق إضافي الجمعة (${currencySymbol})`,
+            `تسعيرة اليوم الثابتة (${currencySymbol})`,
+            `إضافي الجمعة (${currencySymbol})`,
           ]
         : overtimeFilterMode === "extra_hours"
           ? [
@@ -969,9 +1032,9 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
               "الراتب الأساسي",
               "إضافي نهار (ساعة)",
               "إضافي ليل (ساعة)",
+              "مستحق الساعات الزيادة",
               "أيام الجمعة",
-              "إضافي الجمعة (ساعة)",
-              "إجمالي الساعات الإضافية",
+              `إضافي الجمعة (${currencySymbol})`,
               `إجمالي مستحق الإضافي (${currencySymbol})`,
             ];
 
@@ -985,7 +1048,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
           item.baseSalary,
           item.fridayDaysCount,
           item.fridayDates.join(" | ") || "-",
-          item.fridayHours,
+          fridayFlatRate,
           item.fridayPay,
         ];
       }
@@ -1003,8 +1066,6 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
           item.extraHoursPay,
         ];
       }
-      const totalHours =
-        Math.round((item.dayHours + item.nightHours + item.fridayHours) * 100) / 100;
       return [
         item.employeeCode,
         item.employeeName,
@@ -1013,9 +1074,9 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
         item.baseSalary,
         item.dayHours,
         item.nightHours,
+        item.extraHoursPay,
         item.fridayDaysCount,
-        item.fridayHours,
-        totalHours,
+        item.fridayPay,
         item.totalOvertimePay,
       ];
     });
@@ -1054,7 +1115,18 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
 
     const tableRows = filteredRecords
       .map(
-        (rec) => `
+        (rec) => {
+          const absDays = rec.absenceDays || 0;
+          const absDed = rec.absenceDeduction || 0;
+          const friDays = rec.fridayDaysWorked || 0;
+          const friOt = rec.fridayOvertime || 0;
+          const totalDed =
+            (rec.deductions || 0) +
+            (rec.latePenaltyDeduction || 0) +
+            absDed +
+            (rec.loanInstallment || 0) +
+            (rec.socialInsurance || 0);
+          return `
       <tr>
         <td style="border:1px solid #ccc; padding:8px; text-align:right;">${rec.employeeCode}</td>
         <td style="border:1px solid #ccc; padding:8px; text-align:right; font-weight:bold;">${rec.employeeName}</td>
@@ -1062,13 +1134,16 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
         <td style="border:1px solid #ccc; padding:8px; text-align:right;">${rec.department}</td>
         <td style="border:1px solid #ccc; padding:8px; text-align:right;">${rec.baseSalary.toLocaleString()} ${currencySymbol}</td>
         <td style="border:1px solid #ccc; padding:8px; text-align:right;">${rec.allowances.toLocaleString()} ${currencySymbol}</td>
-        <td style="border:1px solid #ccc; padding:8px; text-align:right;">${rec.overtimePay.toLocaleString()} ${currencySymbol}</td>
+        <td style="border:1px solid #ccc; padding:8px; text-align:right;">${(rec.overtimePay || 0).toLocaleString()} ${currencySymbol}</td>
+        <td style="border:1px solid #ccc; padding:8px; text-align:right; color:#047857; font-weight:bold;">${friOt.toLocaleString()} ${currencySymbol}${friDays > 0 ? `<br/><small style="color:#64748b;">(${friDays} جمعة)</small>` : ""}</td>
         <td style="border:1px solid #ccc; padding:8px; text-align:right;">${(rec.bonus || 0).toLocaleString()} ${currencySymbol}</td>
-        <td style="border:1px solid #ccc; padding:8px; text-align:right;">${(rec.deductions + rec.latePenaltyDeduction + rec.loanInstallment + rec.socialInsurance).toLocaleString()} ${currencySymbol}</td>
+        <td style="border:1px solid #ccc; padding:8px; text-align:right; color:#b91c1c;">${absDed > 0 ? `-${absDed.toLocaleString()} ${currencySymbol}<br/><small>(${absDays} يوم)</small>` : "0"}</td>
+        <td style="border:1px solid #ccc; padding:8px; text-align:right;">${totalDed.toLocaleString()} ${currencySymbol}</td>
         <td style="border:1px solid #ccc; padding:8px; text-align:right; font-weight:bold; color:#2563eb;">${rec.netSalary.toLocaleString()} ${currencySymbol}</td>
         <td style="border:1px solid #ccc; padding:8px; text-align:center;">${rec.status === "approved" ? "معتمد" : "مسودة"}</td>
       </tr>
-    `,
+    `;
+        },
       )
       .join("");
 
@@ -1079,15 +1154,15 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
           <style>
             body { font-family: system-ui, -apple-system, sans-serif; padding: 20px; color: #333; }
             h2 { text-align: center; color: #1e3a8a; }
-            table { width: 100%; border-collapse: collapse; margin-top: 20px; }
-            th { background-color: #f1f5f9; border: 1px solid #ccc; padding: 10px; text-align: right; }
-            .meta { margin-bottom: 20px; font-size: 14px; text-align: center; color: #666; }
+            table { width: 100%; border-collapse: collapse; margin-top: 20px; font-size: 12px; }
+            th { background-color: #f1f5f9; border: 1px solid #ccc; padding: 8px; text-align: right; }
+            .meta { margin-bottom: 20px; font-size: 13px; text-align: center; color: #666; }
             .total-row { background-color: #f8fafc; font-weight: bold; }
           </style>
         </head>
         <body>
           <h2>تقرير مسير الرواتب والأجور لشهر: ${selectedMonth}</h2>
-          <div class="meta">تاريخ الطباعة: \${new Date().toLocaleDateString('ar-EG')} | إجمالي السجلات: \${filteredRecords.length}</div>
+          <div class="meta">تاريخ الطباعة: ${new Date().toLocaleDateString('ar-EG')} | إجمالي السجلات: ${filteredRecords.length} | تسعيرة إضافي الجمعة: ${fridayFlatRate} ${currencySymbol}/يوم</div>
           <table>
             <thead>
               <tr>
@@ -1097,23 +1172,27 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                 <th>القسم</th>
                 <th>الراتب الأساسي</th>
                 <th>البدلات</th>
-                <th>الإضافي</th>
+                <th>الإضافي (نهار/ليل)</th>
+                <th>إضافي الجمعة</th>
                 <th>المكافآت</th>
+                <th>خصم الغياب</th>
                 <th>الاستقطاعات الكلية</th>
                 <th>صافي المرتب</th>
                 <th>الحالة</th>
               </tr>
             </thead>
             <tbody>
-              \${tableRows}
+              ${tableRows}
               <tr class="total-row">
-                <td colspan="4" style="border:1px solid #ccc; padding:8px; text-align:center;">الشبكة الإجمالية</td>
-                <td style="border:1px solid #ccc; padding:8px; text-align:right;">\${totalBaseSalary.toLocaleString()} \${currencySymbol}</td>
-                <td style="border:1px solid #ccc; padding:8px; text-align:right;">\${totalAllowances.toLocaleString()} \${currencySymbol}</td>
-                <td style="border:1px solid #ccc; padding:8px; text-align:right;">\${totalOvertime.toLocaleString()} \${currencySymbol}</td>
-                <td style="border:1px solid #ccc; padding:8px; text-align:right;">\${totalBonuses.toLocaleString()} \${currencySymbol}</td>
-                <td style="border:1px solid #ccc; padding:8px; text-align:right;">\${totalDeductions.toLocaleString()} \${currencySymbol}</td>
-                <td style="border:1px solid #ccc; padding:8px; text-align:right; color:#1e3a8a;">\${totalNetSalary.toLocaleString()} \${currencySymbol}</td>
+                <td colspan="4" style="border:1px solid #ccc; padding:8px; text-align:center;">الإجمالي</td>
+                <td style="border:1px solid #ccc; padding:8px; text-align:right;">${totalBaseSalary.toLocaleString()} ${currencySymbol}</td>
+                <td style="border:1px solid #ccc; padding:8px; text-align:right;">${totalAllowances.toLocaleString()} ${currencySymbol}</td>
+                <td style="border:1px solid #ccc; padding:8px; text-align:right;">${totalOvertime.toLocaleString()} ${currencySymbol}</td>
+                <td style="border:1px solid #ccc; padding:8px; text-align:right; color:#047857;">${totalFridayOvertime.toLocaleString()} ${currencySymbol}</td>
+                <td style="border:1px solid #ccc; padding:8px; text-align:right;">${totalBonuses.toLocaleString()} ${currencySymbol}</td>
+                <td style="border:1px solid #ccc; padding:8px; text-align:right; color:#b91c1c;">-${totalAbsenceDeduction.toLocaleString()} ${currencySymbol}</td>
+                <td style="border:1px solid #ccc; padding:8px; text-align:right;">${totalDeductions.toLocaleString()} ${currencySymbol}</td>
+                <td style="border:1px solid #ccc; padding:8px; text-align:right; color:#1e3a8a;">${totalNetSalary.toLocaleString()} ${currencySymbol}</td>
                 <td style="border:1px solid #ccc; padding:8px; text-align:center;">-</td>
               </tr>
             </tbody>
@@ -1319,7 +1398,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
       )}
 
       {/* Dynamic Summary Cards */}
-      <div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-3 text-xs">
+      <div className="grid grid-cols-2 md:grid-cols-4 lg:grid-cols-7 gap-3 text-xs">
         <div className="p-4 rounded-2xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-xs">
           <span className="text-[11px] text-slate-400 font-bold block">
             الراتب الأساسي
@@ -1356,6 +1435,18 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
           </p>
         </div>
 
+        <div className="p-4 rounded-2xl bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 shadow-xs">
+          <span className="text-[11px] text-emerald-700 dark:text-emerald-300 font-bold block">
+            إضافي الجمعة
+          </span>
+          <p className="text-base font-extrabold text-emerald-700 dark:text-emerald-300 mt-1">
+            +{totalFridayOvertime.toLocaleString()} {currencySymbol}
+          </p>
+          <span className="text-[10px] text-emerald-600/80 dark:text-emerald-400 font-bold block mt-0.5">
+            {totalFridayDays} يوم × {fridayFlatRate}
+          </span>
+        </div>
+
         <div className="p-4 rounded-2xl bg-white dark:bg-slate-800 border border-slate-200 dark:border-slate-700 shadow-xs">
           <span className="text-[11px] text-slate-400 font-bold block">
             إجمالي الاستقطاعات
@@ -1363,9 +1454,14 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
           <p className="text-base font-extrabold text-red-500 mt-1">
             -{totalDeductions.toLocaleString()} {currencySymbol}
           </p>
+          {totalAbsenceDeduction > 0 && (
+            <span className="text-[10px] text-red-500/80 font-bold block mt-0.5">
+              منها غياب: -{totalAbsenceDeduction.toLocaleString()}
+            </span>
+          )}
         </div>
 
-        <div className="p-4 rounded-2xl bg-gradient-to-tr from-blue-950 to-indigo-900 text-white col-span-2 lg:col-span-1 shadow-sm border border-blue-900">
+        <div className="p-4 rounded-2xl bg-gradient-to-tr from-blue-950 to-indigo-900 text-white col-span-2 md:col-span-4 lg:col-span-1 shadow-sm border border-blue-900">
           <span className="text-[11px] text-blue-200 font-bold block">
             صافي المرتبات الكلي
           </span>
@@ -1387,8 +1483,18 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
               value={searchQuery}
               onChange={(e) => setSearchQuery(e.target.value)}
               placeholder="ابحث عن موظف أو مسمى..."
-              className="w-full pr-10 pl-4 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-bold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-600 focus:bg-white dark:focus:bg-slate-950 transition-all"
+              className="w-full pr-10 pl-8 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-xs font-bold text-slate-800 dark:text-slate-100 focus:outline-none focus:border-blue-600 focus:bg-white dark:focus:bg-slate-950 transition-all"
             />
+            {searchQuery && (
+              <button
+                type="button"
+                onClick={() => setSearchQuery("")}
+                title="مسح البحث"
+                className="p-0.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 absolute left-2.5 top-1/2 -translate-y-1/2 cursor-pointer"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
           </div>
 
           {/* Department Filter Selector */}
@@ -1408,6 +1514,39 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
             </select>
             <ChevronDown className="absolute left-3 top-1/2 -translate-y-1/2 w-3.5 h-3.5 text-slate-400 pointer-events-none" />
           </div>
+
+          {/* Flat Friday Overtime Rate Input (synced to Settings) */}
+          {onUpdateCompanySettings && companySettings && (
+            <div className="flex items-center gap-2 bg-emerald-50/70 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 px-3 py-1.5 rounded-xl w-full sm:w-auto shrink-0">
+              <label
+                htmlFor="friday-flat-rate-input"
+                className="text-[11px] font-extrabold text-emerald-800 dark:text-emerald-200 whitespace-nowrap"
+              >
+                تسعيرة إضافي الجمعة:
+              </label>
+              <input
+                id="friday-flat-rate-input"
+                type="number"
+                min={0}
+                step={1}
+                disabled={isApproved}
+                value={fridayFlatRate === 0 ? "" : fridayFlatRate}
+                onChange={(e) => {
+                  const nextRate = Math.max(0, Number(e.target.value) || 0);
+                  onUpdateCompanySettings({
+                    ...companySettings,
+                    fridayFlatRate: nextRate,
+                  });
+                }}
+                placeholder="0"
+                title="مبلغ ثابت لكل يوم جمعة يعمل فيه الموظف (بدون حساب ساعات)"
+                className="w-20 px-2 py-1 text-center rounded-lg border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 font-black text-xs text-emerald-700 dark:text-emerald-300 focus:outline-none focus:ring-1 focus:ring-emerald-500 disabled:opacity-60"
+              />
+              <span className="text-[10px] font-bold text-emerald-700 dark:text-emerald-400 whitespace-nowrap">
+                {currencySymbol}/يوم
+              </span>
+            </div>
+          )}
         </div>
 
         {/* Action Controls & Utilities */}
@@ -1511,6 +1650,9 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
               <th className="p-3.5 text-center text-blue-600 dark:text-blue-400">الحوافز ({currencySymbol})</th>
               <th className="p-3.5 text-center text-emerald-600 dark:text-emerald-400">البدلات ({currencySymbol})</th>
               <th className="p-3.5 text-center text-teal-600 dark:text-teal-400">بدلات أخرى ({currencySymbol})</th>
+              <th className="p-3.5 text-center font-black text-emerald-700 dark:text-emerald-300 bg-emerald-50/40 dark:bg-emerald-950/20">
+                إضافي الجمعة ({currencySymbol})
+              </th>
               <th className="p-3.5 text-center">الخصم / التأخير</th>
               <th className="p-3.5 text-center">التأمينات / سلف</th>
               <th className="p-3.5 text-center font-black text-indigo-600 dark:text-indigo-400 bg-indigo-50/20 dark:bg-indigo-950/10 min-w-[110px]">
@@ -1525,7 +1667,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
             {filteredRecords.length === 0 ? (
               <tr>
                 <td
-                  colSpan={11}
+                  colSpan={10}
                   className="p-10 text-center text-slate-500 font-bold"
                 >
                   <div className="flex flex-col items-center justify-center gap-3 py-6">
@@ -1564,17 +1706,12 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
               </tr>
             ) : (
               filteredRecords.map((rec, idx) => {
-                const dayHours =
-                  rec.overtimeHoursDay !== undefined ? rec.overtimeHoursDay : 0;
-                const nightHours =
-                  rec.overtimeHoursNight !== undefined
-                    ? rec.overtimeHoursNight
-                    : 0;
-                const fridayHours =
-                  rec.fridayOvertimeHours !== undefined
-                    ? rec.fridayOvertimeHours
-                    : 0;
-                const bonusVal = rec.bonus !== undefined ? rec.bonus : 0;
+                const fridayDaysWorkedVal = rec.fridayDaysWorked || 0;
+                const fridayOvertimeVal = rec.fridayOvertime || 0;
+                const absenceDaysVal = rec.absenceDays || 0;
+                const absenceDeductionVal = rec.absenceDeduction || 0;
+                const totalPenaltyVal =
+                  (rec.deductions || 0) + (rec.latePenaltyDeduction || 0) + absenceDeductionVal;
 
                 return (
                   <tr
@@ -1676,13 +1813,27 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                       )}
                     </td>
 
-                    {/* Deductions & late penalties */}
+                    {/* Independent Flat-Rate Friday Overtime (إضافي الجمعة) */}
+                    <td className="p-2 text-center bg-emerald-50/30 dark:bg-emerald-950/15">
+                      <div className="flex flex-col items-center">
+                        <span className="font-black text-emerald-700 dark:text-emerald-300">
+                          {fridayOvertimeVal > 0 ? `+${fridayOvertimeVal.toLocaleString()}` : "0"}
+                        </span>
+                        {fridayDaysWorkedVal > 0 && (
+                          <span className="text-[10px] text-emerald-600/80 dark:text-emerald-400 font-bold">
+                            {fridayDaysWorkedVal} جمعة × {fridayFlatRate}
+                          </span>
+                        )}
+                      </div>
+                    </td>
+
+                    {/* Deductions, late penalties & absence */}
                     <td className="p-2 text-center">
                       {isSpreadsheetMode && !isApproved ? (
-                        <div className="flex items-center justify-center gap-1">
+                        <div className="flex flex-col items-center gap-1">
                           <input
                             type="number"
-                            value={(rec.deductions + rec.latePenaltyDeduction) || ""}
+                            value={rec.deductions || ""}
                             onChange={(e) =>
                               handleFieldChange(
                                 rec,
@@ -1694,13 +1845,25 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                             placeholder="0"
                             className="w-16 p-1.5 text-center rounded-lg border border-red-200 dark:border-red-900/50 bg-red-50/30 dark:bg-red-950/20 font-bold text-xs focus:ring-1 focus:ring-red-500 focus:outline-none text-red-500"
                           />
+                          {absenceDaysVal > 0 && (
+                            <span className="text-[10px] font-bold text-red-600 dark:text-red-400 whitespace-nowrap">
+                              غياب: {absenceDaysVal}ي (-{absenceDeductionVal.toLocaleString()})
+                            </span>
+                          )}
                         </div>
                       ) : (
-                        <span className="font-bold text-red-500">
-                          {rec.deductions + rec.latePenaltyDeduction > 0
-                            ? `-${(rec.deductions + rec.latePenaltyDeduction).toLocaleString()}`
-                            : "0"}
-                        </span>
+                        <div className="flex flex-col items-center gap-0.5">
+                          <span className="font-bold text-red-500">
+                            {totalPenaltyVal > 0
+                              ? `-${totalPenaltyVal.toLocaleString()}`
+                              : "0"}
+                          </span>
+                          {absenceDaysVal > 0 && (
+                            <span className="text-[10px] font-bold text-red-600/90 dark:text-red-400 whitespace-nowrap">
+                              غياب {absenceDaysVal} يوم (-{absenceDeductionVal.toLocaleString()})
+                            </span>
+                          )}
+                        </div>
                       )}
                     </td>
 
@@ -1727,7 +1890,16 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
 
                     {/* Actions controls */}
                     <td className="p-3.5 text-center">
-                      <div className="flex items-center justify-center gap-2">
+                      <div className="flex items-center justify-center gap-1.5">
+                        {/* Payslip / details button */}
+                        <button
+                          type="button"
+                          onClick={() => setActivePayslipRecord(rec)}
+                          title="عرض وطباعة قسيمة الراتب وتفاصيل الغياب وإضافي الجمعة"
+                          className="p-1.5 rounded-xl bg-slate-100 hover:bg-slate-200 text-slate-700 dark:bg-slate-700/60 dark:text-slate-200 transition-all cursor-pointer"
+                        >
+                          <Eye className="w-3.5 h-3.5" />
+                        </button>
                         {/* Detail edit button */}
                         <button
                           disabled={isApproved}
@@ -1893,9 +2065,9 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
         <div className="flex flex-wrap items-center gap-3 text-[11px] font-bold">
           {overtimeFilterMode !== "extra_hours" && (
             <div className="px-3 py-1.5 rounded-xl bg-emerald-50 dark:bg-emerald-950/30 text-emerald-700 dark:text-emerald-300 border border-emerald-100 dark:border-emerald-900/40">
-              ساعات الجمعة:{" "}
+              أيام الجمعة:{" "}
               <span className="font-black">
-                {displayedOvertimeItems.reduce((s, i) => s + i.fridayHours, 0)}س
+                {displayedOvertimeItems.reduce((s, i) => s + i.fridayDaysCount, 0)} يوم × {fridayFlatRate} {currencySymbol}
               </span>
             </div>
           )}
@@ -1945,9 +2117,9 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
               {overtimeFilterMode === "friday" && (
                 <>
                   <th className="p-3.5 text-center min-w-[160px]">أيام وتواريخ الجمعة</th>
-                  <th className="p-3.5 text-center">ساعات إضافي الجمعة</th>
+                  <th className="p-3.5 text-center">تسعيرة اليوم الثابتة</th>
                   <th className="p-3.5 text-center font-black text-emerald-600 dark:text-emerald-400 bg-emerald-50/30 dark:bg-emerald-950/15">
-                    مستحق إضافي الجمعة
+                    إضافي الجمعة
                   </th>
                 </>
               )}
@@ -1965,7 +2137,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                 <>
                   <th className="p-3.5 text-center">إضافي نهار (ساعة)</th>
                   <th className="p-3.5 text-center">إضافي ليل (ساعة)</th>
-                  <th className="p-3.5 text-center">إضافي الجمعة (ساعة)</th>
+                  <th className="p-3.5 text-center">أيام الجمعة (ثابت)</th>
                   <th className="p-3.5 text-center font-black text-indigo-600 dark:text-indigo-400 bg-indigo-50/20 dark:bg-indigo-950/10">
                     إجمالي قيمة الإضافي
                   </th>
@@ -2062,17 +2234,18 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                           {isSpreadsheetMode && !isApproved ? (
                             <input
                               type="number"
-                              value={item.fridayHours || ""}
+                              min={0}
+                              value={item.fridayDaysCount || ""}
                               onChange={(e) =>
-                                handleFieldChange(rec, "fridayOvertimeHours", e.target.value)
+                                handleFieldChange(rec, "fridayDaysWorked", Math.max(0, Number(e.target.value) || 0))
                               }
                               onFocus={(e) => e.target.select()}
                               placeholder="0"
                               className="w-16 p-1.5 text-center rounded-lg border border-emerald-200 dark:border-emerald-900/60 bg-emerald-50/30 dark:bg-emerald-950/20 font-bold text-xs focus:ring-1 focus:ring-emerald-500 focus:outline-none text-emerald-600 dark:text-emerald-300"
                             />
                           ) : (
-                            <span className="font-bold text-emerald-600 dark:text-emerald-400">
-                              {item.fridayHours}س <span className="text-[9px] text-slate-400 font-normal">(×{item.fridayRate})</span>
+                            <span className="font-bold text-emerald-700 dark:text-emerald-300">
+                              {fridayFlatRate.toLocaleString()} {currencySymbol} / يوم
                             </span>
                           )}
                         </td>
@@ -2179,9 +2352,10 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                           {isSpreadsheetMode && !isApproved ? (
                             <input
                               type="number"
-                              value={item.fridayHours || ""}
+                              min={0}
+                              value={item.fridayDaysCount || ""}
                               onChange={(e) =>
-                                handleFieldChange(rec, "fridayOvertimeHours", e.target.value)
+                                handleFieldChange(rec, "fridayDaysWorked", Math.max(0, Number(e.target.value) || 0))
                               }
                               onFocus={(e) => e.target.select()}
                               placeholder="0"
@@ -2190,11 +2364,11 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                           ) : (
                             <div className="flex flex-col items-center">
                               <span className="font-bold text-emerald-600 dark:text-emerald-400">
-                                {item.fridayHours}س <span className="text-[9px] text-slate-400 font-normal">(×{item.fridayRate})</span>
+                                {item.fridayDaysCount > 0 ? `${item.fridayDaysCount} جمعة` : "-"}
                               </span>
                               {item.fridayDaysCount > 0 && (
-                                <span className="text-[9px] text-slate-400">
-                                  ({item.fridayDaysCount} جمعة)
+                                <span className="text-[9px] text-emerald-700 dark:text-emerald-300 font-bold">
+                                  ({item.fridayPay.toLocaleString()} {currencySymbol})
                                 </span>
                               )}
                             </div>
@@ -2328,17 +2502,75 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                 </div>
               </div>
 
-              {/* Row 2: Overtime Direct Cash Entry & Optional Hours Breakdown */}
+              {/* Row 2A: Independent Flat-Rate Friday Overtime */}
+              <div className="border border-emerald-200 dark:border-emerald-800 p-4 rounded-2xl space-y-3 bg-emerald-50/50 dark:bg-emerald-950/20">
+                <h4 className="font-extrabold text-[11px] text-emerald-700 dark:text-emerald-300 flex items-center gap-1.5 border-b border-emerald-200/70 dark:border-emerald-800 pb-1.5">
+                  <CalendarDays className="w-4 h-4 text-emerald-600" />
+                  <span>إضافي الجمعة (مبلغ ثابت لكل يوم جمعة - مستقل تماماً)</span>
+                </h4>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                  <div>
+                    <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                      عدد أيام الجمعة
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={editingRecord.fridayDaysWorked || ""}
+                      onChange={(e) =>
+                        setEditingRecord(
+                          calculateRecord(editingRecord, {
+                            fridayDaysWorked: Math.max(0, Number(e.target.value) || 0),
+                            manualOvertimeOverride: true,
+                          }),
+                        )
+                      }
+                      placeholder="0"
+                      className="w-full p-2.5 rounded-xl border border-emerald-200 dark:border-emerald-700 bg-white dark:bg-slate-900 font-bold text-xs"
+                    />
+                  </div>
+                  <div>
+                    <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
+                      تسعيرة اليوم (من الإعدادات)
+                    </label>
+                    <div className="w-full p-2.5 rounded-xl border border-emerald-100 dark:border-emerald-800 bg-emerald-100/50 dark:bg-emerald-950/50 font-black text-xs text-emerald-800 dark:text-emerald-200">
+                      {fridayFlatRate.toLocaleString()} {currencySymbol} / يوم
+                    </div>
+                  </div>
+                  <div>
+                    <label className="font-bold text-emerald-800 dark:text-emerald-200 block mb-1">
+                      قيمة إضافي الجمعة ({currencySymbol})
+                    </label>
+                    <input
+                      type="number"
+                      min={0}
+                      value={editingRecord.fridayOvertime || ""}
+                      onChange={(e) =>
+                        setEditingRecord(
+                          calculateRecord(editingRecord, {
+                            fridayOvertime: Math.max(0, Number(e.target.value) || 0),
+                            manualOvertimeOverride: true,
+                          }),
+                        )
+                      }
+                      placeholder="0"
+                      className="w-full p-2.5 rounded-xl border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 font-black text-emerald-700 dark:text-emerald-300 text-xs"
+                    />
+                  </div>
+                </div>
+              </div>
+
+              {/* Row 2B: Regular Overtime (Day & Night Hours Only) */}
               <div className="border border-slate-200 dark:border-slate-700 p-4 rounded-2xl space-y-3 bg-white dark:bg-slate-800">
                 <h4 className="font-extrabold text-[11px] text-blue-600 flex items-center gap-1 border-b border-slate-100 dark:border-slate-700 pb-1.5">
                   <ArrowUpRight className="w-4 h-4 text-emerald-500" />
-                  <span>مبلغ وتفاصيل العمل الإضافي (Overtime)</span>
+                  <span>مبلغ وتفاصيل العمل الإضافي العادي (نهار / ليل)</span>
                 </h4>
 
                 {/* Direct Overtime Amount (Free Entry) */}
                 <div className="bg-blue-50/70 dark:bg-blue-950/40 p-3 rounded-xl border border-blue-200 dark:border-blue-900">
                   <label className="font-extrabold text-blue-900 dark:text-blue-200 block mb-1">
-                    مبلغ الإضافي (ج.م) - إدخال حر مباشر بدون الحاجة لحساب الساعات
+                    مبلغ الإضافي العادي ({currencySymbol}) - إدخال حر مباشر
                   </label>
                   <input
                     type="number"
@@ -2351,14 +2583,14 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                         }),
                       )
                     }
-                    placeholder="أدخل قيمة الإضافي بالجنيه بحرية..."
+                    placeholder="أدخل قيمة الإضافي العادي بالجنيه..."
                     className="w-full p-2.5 rounded-xl border border-blue-300 dark:border-blue-700 bg-white dark:bg-slate-900 font-black text-blue-600 dark:text-blue-400 text-sm focus:ring-2 focus:ring-blue-500 focus:outline-none"
                   />
                 </div>
 
                 {/* Optional Hours Breakdown */}
                 <div className="pt-2 border-t border-slate-100 dark:border-slate-700/60">
-                  <p className="font-bold text-slate-500 dark:text-slate-400 text-[10px] mb-2">أو يمكنك استخدام حاسبة الساعات التلقائية (اختياري):</p>
+                  <p className="font-bold text-slate-500 dark:text-slate-400 text-[10px] mb-2">أو يمكنك استخدام حاسبة الساعات التلقائية (للنهار والليل فقط):</p>
                   <div className="grid grid-cols-2 gap-3">
                   {/* Day OT Hours */}
                   <div>
@@ -2457,62 +2689,13 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                       <option value="3.0">3.0 ×</option>
                     </select>
                   </div>
-
-                  {/* Friday OT Hours */}
-                  <div>
-                    <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                      إضافي يوم الجمعة (ساعات)
-                    </label>
-                    <input
-                      type="number"
-                      value={editingRecord.fridayOvertimeHours || ""}
-                      onChange={(e) =>
-                        setEditingRecord(
-                          calculateRecord(editingRecord, {
-                            fridayOvertimeHours: Number(e.target.value),
-                            manualOvertimeOverride: true,
-                          }),
-                        )
-                      }
-                      className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-xs"
-                      placeholder="0"
-                    />
-                  </div>
-
-                  {/* Friday OT Rate Multiplier */}
-                  <div>
-                    <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                      معامل يوم الجمعة
-                    </label>
-                    <select
-                      value={
-                        editingRecord.fridayOvertimeRate !== undefined
-                          ? editingRecord.fridayOvertimeRate
-                          : 2.0
-                      }
-                      onChange={(e) =>
-                        setEditingRecord(
-                          calculateRecord(editingRecord, {
-                            fridayOvertimeRate: Number(e.target.value),
-                            manualOvertimeOverride: true,
-                          }),
-                        )
-                      }
-                      className="w-full p-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 font-bold text-xs"
-                    >
-                      <option value="2.0">2.0 × (ساعتين - مضاعف)</option>
-                      <option value="1.5">1.5 × (ساعة ونصف)</option>
-                      <option value="2.5">2.5 ×</option>
-                      <option value="3.0">3.0 × (3 ساعات)</option>
-                    </select>
-                  </div>
                 </div>
 
-                <div className="text-[10px] text-slate-400 leading-relaxed font-semibold bg-blue-50/50 dark:bg-blue-950/20 p-2 rounded-xl border border-blue-100 dark:border-blue-900">
-                  * يتم احتساب قيمة الساعة الإضافية تلقائياً: (الراتب الأساسي /
+                <div className="text-[10px] text-slate-400 leading-relaxed font-semibold bg-blue-50/50 dark:bg-blue-950/20 p-2 rounded-xl border border-blue-100 dark:border-blue-900 mt-2">
+                  * يتم احتساب قيمة الساعة الإضافية العادية تلقائياً: (الراتب الأساسي /
                   240) × الساعات × المعامل.
                   <br />
-                  قيمة الأجر الإضافي المحتسب حالياً:{" "}
+                  قيمة الأجر الإضافي العادي المحتسب حالياً:{" "}
                   <strong className="text-blue-600 dark:text-blue-400">
                     {editingRecord.overtimePay} {currencySymbol}
                   </strong>
@@ -2520,7 +2703,7 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                 </div>
               </div>
 
-              {/* Row 3: Bonuses & Deductions */}
+              {/* Row 3: Bonuses, Absence & Deductions */}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 bg-slate-50 dark:bg-slate-900/30 p-3.5 rounded-2xl">
                 <div>
                   <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
@@ -2561,8 +2744,48 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                 </div>
 
                 <div>
+                  <label className="font-bold text-red-700 dark:text-red-300 block mb-1">
+                    أيام الغياب (خصم اليوم = الأساسي ÷ 30)
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editingRecord.absenceDays || ""}
+                    onChange={(e) =>
+                      setEditingRecord(
+                        calculateRecord(editingRecord, {
+                          absenceDays: Math.max(0, Number(e.target.value) || 0),
+                        }),
+                      )
+                    }
+                    className="w-full p-2.5 rounded-xl border border-red-200 dark:border-red-800 bg-white dark:bg-slate-900 font-bold text-xs text-red-600 dark:text-red-400"
+                    placeholder="0"
+                  />
+                </div>
+
+                <div>
+                  <label className="font-bold text-red-700 dark:text-red-300 block mb-1">
+                    إجمالي خصم الغياب ({currencySymbol})
+                  </label>
+                  <input
+                    type="number"
+                    min={0}
+                    value={editingRecord.absenceDeduction || ""}
+                    onChange={(e) =>
+                      setEditingRecord(
+                        calculateRecord(editingRecord, {
+                          absenceDeduction: Math.max(0, Number(e.target.value) || 0),
+                        }),
+                      )
+                    }
+                    className="w-full p-2.5 rounded-xl border border-red-200 dark:border-red-800 bg-white dark:bg-slate-900 font-bold text-xs text-red-600 dark:text-red-400"
+                    placeholder="0"
+                  />
+                </div>
+
+                <div>
                   <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                    جزاءات التأخير والغياب ({currencySymbol})
+                    جزاءات التأخير ({currencySymbol})
                   </label>
                   <input
                     type="number"
@@ -2635,16 +2858,19 @@ export const PayrollView: React.FC<PayrollViewProps> = ({
                       editingRecord.baseSalary +
                       editingRecord.allowances +
                       (editingRecord.otherAllowances || 0) +
-                      (editingRecord.bonus || 0)
+                      (editingRecord.bonus || 0) +
+                      (editingRecord.overtimePay || 0) +
+                      (editingRecord.fridayOvertime || 0)
                     ).toLocaleString()}
                   </div>
                   <div>
                     (-) إجمالي الخصميات:{" "}
                     {(
-                      editingRecord.deductions +
-                      editingRecord.latePenaltyDeduction +
-                      editingRecord.loanInstallment +
-                      editingRecord.socialInsurance
+                      (editingRecord.deductions || 0) +
+                      (editingRecord.latePenaltyDeduction || 0) +
+                      (editingRecord.absenceDeduction || 0) +
+                      (editingRecord.loanInstallment || 0) +
+                      (editingRecord.socialInsurance || 0)
                     ).toLocaleString()}
                   </div>
                 </div>

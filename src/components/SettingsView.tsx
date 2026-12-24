@@ -92,6 +92,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
   >(resolvedRules.fridayOvertimeMode);
   const [fridayBaseHours, setFridayBaseHours] = useState<number>(resolvedRules.fridayBaseHours);
   const [fridayOvertimeRate, setFridayOvertimeRate] = useState<number>(resolvedRules.fridayOvertimeRate);
+  const [fridayFlatRate, setFridayFlatRate] = useState<number>(resolvedRules.fridayFlatRate);
   const [fridayNightSplitAtMidnight, setFridayNightSplitAtMidnight] = useState<boolean>(
     resolvedRules.fridayNightSplitAtMidnight
   );
@@ -139,6 +140,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       setFridayOvertimeMode(nextRules.fridayOvertimeMode);
       setFridayBaseHours(nextRules.fridayBaseHours);
       setFridayOvertimeRate(nextRules.fridayOvertimeRate);
+      setFridayFlatRate(nextRules.fridayFlatRate);
       setFridayNightSplitAtMidnight(nextRules.fridayNightSplitAtMidnight);
       setShift3FridayRule(nextRules.shift3FridayRule);
       setDefaultAnchorWeekDate(nextRules.defaultAnchorWeekDate);
@@ -229,6 +231,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       fridayOvertimeMode,
       fridayBaseHours: Math.max(0, Number(fridayBaseHours) || 0),
       fridayOvertimeRate: Math.max(0.5, Number(fridayOvertimeRate) || 2),
+      fridayFlatRate: Math.max(0, Number(fridayFlatRate) || 0),
       fridayNightSplitAtMidnight,
       shift3FridayRule,
       defaultAnchorWeekDate: defaultAnchorWeekDate || '2026-01-03',
@@ -838,6 +841,24 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </select>
               </div>
 
+              <div className="p-3 rounded-xl bg-emerald-50/80 dark:bg-emerald-950/30 border border-emerald-200 dark:border-emerald-800 space-y-1.5">
+                <label className="font-extrabold text-emerald-900 dark:text-emerald-200 block">
+                  تسعيرة إضافي الجمعة ({currencySymbol} / يوم)
+                </label>
+                <input
+                  type="number"
+                  min={0}
+                  step={1}
+                  value={fridayFlatRate === 0 ? '' : fridayFlatRate}
+                  onChange={(e) => setFridayFlatRate(Math.max(0, Number(e.target.value) || 0))}
+                  placeholder="0 (مثال: 300)"
+                  className="w-full p-2 rounded-xl border border-emerald-300 dark:border-emerald-700 bg-white dark:bg-slate-900 font-black text-emerald-700 dark:text-emerald-300"
+                />
+                <p className="text-[10px] text-emerald-700 dark:text-emerald-400 leading-relaxed">
+                  مبلغ ثابت لكل يوم جمعة يعمل فيه الموظف (بدون حساب ساعات أو مضاعفات). يظهر في عمود مستقل بجدول المرتبات. إذا كانت القيمة 0 أو فارغة لا يُضاف شيء.
+                </p>
+              </div>
+
               <div className="grid grid-cols-2 gap-2">
                 <div>
                   <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
@@ -854,7 +875,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
                 </div>
                 <div>
                   <label className="font-bold text-slate-700 dark:text-slate-300 block mb-1">
-                    مضاعف الجمعة
+                    مضاعف الجمعة (للمرجع)
                   </label>
                   <input
                     type="number"

@@ -198,10 +198,14 @@ export interface PayrollRecord {
   fridayOvertimeHours?: number;
   fridayOvertimeRate?: number;
   fridayOvertimePay?: number;
+  fridayDaysWorked?: number; // عدد أيام الجمعة التي عمل فيها الموظف
+  fridayOvertime?: number; // إضافي الجمعة الثابت (التسعيرة × عدد أيام الجمعة) - مستقل عن الحوافز والبدلات
   manualOvertimeOverride?: boolean;
   bonus?: number;
   deductions: number;
   latePenaltyDeduction: number;
+  absenceDays?: number; // عدد أيام الغياب في الشهر
+  absenceDeduction?: number; // إجمالي خصم الغياب ((الأساسي ÷ 30) × عدد أيام الغياب)
   loanInstallment: number;
   socialInsurance: number;
   netSalary: number;
@@ -290,6 +294,7 @@ export interface CompanySettings {
   fridayOvertimeMode?: 'all_hours_friday_ot' | 'split_8h_plus_4h' | 'day_plus_ot'; // نظام إضافي الجمعة
   fridayBaseHours?: number; // الساعات الأساسية للجمعة في حالة التقسيم (افتراضي 8)
   fridayOvertimeRate?: number; // معامل أجر ساعة إضافي الجمعة (افتراضي 2.0)
+  fridayFlatRate?: number; // تسعيرة إضافي الجمعة الثابتة لليوم الواحد بالجنيه (0 = معطل)
   fridayNightSplitAtMidnight?: boolean; // تقسيم وردية الجمعة الليلية عند منتصف الليل (افتراضي لا)
   shift3FridayRule?: 'review' | 'allow_friday_1' | 'allow_friday_2' | 'disallow'; // قاعدة عمل موظف الوردية 3 يوم الجمعة
   defaultAnchorWeekDate?: string; // تاريخ مرجعي افتراضي للأسبوع المرجعي (السبت-الجمعة)

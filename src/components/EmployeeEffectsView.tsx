@@ -20,8 +20,6 @@ interface EmployeeEffectsViewProps {
   attendance: AttendanceRecord[];
   payroll: PayrollRecord[];
   departments: Department[];
-  searchTerm: string;
-  setSearchTerm: (term: string) => void;
   currencySymbol: string;
   onUpdateAttendanceRecord?: (record: AttendanceRecord) => void;
   onAddAttendanceRecord?: (record: AttendanceRecord) => void;
@@ -32,12 +30,11 @@ export const EmployeeEffectsView: React.FC<EmployeeEffectsViewProps> = ({
   attendance,
   payroll,
   departments,
-  searchTerm,
-  setSearchTerm,
   currencySymbol,
   onUpdateAttendanceRecord,
   onAddAttendanceRecord
 }) => {
+  const [searchTerm, setSearchTerm] = useState<string>('');
   const [selectedDept, setSelectedDept] = useState<string>('all');
     const [editingEmployee, setEditingEmployee] = useState<Employee | null>(null);
   const [effectOverrides, setEffectOverrides] = useState<Record<string, {
@@ -251,8 +248,18 @@ export const EmployeeEffectsView: React.FC<EmployeeEffectsViewProps> = ({
             placeholder="بحث باسم الموظف أو الكود..."
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
-            className="w-full pl-4 pr-11 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-medium focus:ring-2 focus:ring-indigo-500 focus:outline-none transition-shadow"
+            className="w-full pl-9 pr-11 py-2.5 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-900 dark:text-white font-medium focus:ring-2 focus:ring-indigo-500 focus:outline-none transition-shadow"
           />
+          {searchTerm && (
+            <button
+              type="button"
+              onClick={() => setSearchTerm('')}
+              title="مسح البحث"
+              className="p-0.5 rounded-md text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 absolute left-3 top-1/2 -translate-y-1/2 cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          )}
         </div>
         <div className="relative min-w-[200px]">
           <Filter className="absolute right-3 top-1/2 -translate-y-1/2 w-4 h-4 text-slate-400" />
